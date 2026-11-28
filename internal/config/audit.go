@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -111,8 +112,12 @@ func validateAuditStaging(audit AuditConfig, keyPath string) error {
 	if err != nil {
 		return fmt.Errorf("audit.staging.dir: resolve the key directory: %w", err)
 	}
+	keyFile, err := physicalKey(keyPath)
+	if err != nil {
+		return fmt.Errorf("audit.staging.dir: %w", err)
+	}
 	// The key file itself may be a link, so its real directory is checked too.
-	if overlap(dir, keyDir) || overlap(physical(dir), filepath.Dir(physical(keyPath))) {
+	if overlap(dir, keyDir) || overlap(physicalDir(dir), filepath.Dir(keyFile)) {
 		return errors.New("audit.staging.dir must not be the directory of key_path, contain it or be inside it")
 	}
 	return nil
@@ -126,54 +131,140 @@ func overlap(a, b string) bool {
 	if within(a, b) || within(b, a) {
 		return true
 	}
-	a, b = physical(a), physical(b)
+	// a and b are cleaned directories, or results of physical: no ".." is
+	// left that physical could refuse.
+	a, b = physicalDir(a), physicalDir(b)
 	return within(a, b) || within(b, a)
 }
 
-// physical returns the absolute path with every symbolic link along it
-// followed. The part that does not exist yet is appended as written, so a
-// directory created later is compared by where it will be created; a link
-// whose target does not exist yet is followed by its text. When the path
-// cannot be resolved it is returned as written, which the lexical check
-// still covers.
-func physical(path string) string {
-	written, err := filepath.Abs(path)
+// physicalDir is physical for a directory the caller has cleaned, as the
+// staging and archive openers use it; nothing is left that physical refuses.
+func physicalDir(dir string) string {
+	resolved, err := physical(dir)
 	if err != nil {
-		return filepath.Clean(path)
+		return filepath.Clean(dir)
+	}
+	return resolved
+}
+
+// physicalKey returns where key_path really is, as security.LoadOrCreateKey
+// opens it: the path as written, not cleaned.
+func physicalKey(keyPath string) (string, error) {
+	resolved, err := physical(keyPath)
+	if err != nil {
+		return "", fmt.Errorf("key_path: %w", err)
+	}
+	return resolved, nil
+}
+
+// physical returns the absolute path with every symbolic link along it
+// followed, the way the operating system resolves the path as written. On
+// Unix a ".." goes up from where the link before it points, so the path is
+// not cleaned first: it is made absolute textually and EvalSymlinks, which
+// walks the components that way, resolves the deepest prefix that exists.
+// Windows collapses ".." as text before it follows links, so there the path
+// is cleaned first. The part that does not exist yet is appended as written,
+// so a directory created later is compared by where it will be created; a
+// link whose target does not exist yet is followed by its text. A ".." in
+// that part cannot be resolved before the directories exist and is refused.
+// When the path cannot be resolved otherwise it is returned as written,
+// which the lexical check still covers.
+func physical(path string) (string, error) {
+	written, err := absolute(path)
+	if err != nil {
+		return filepath.Clean(path), nil
 	}
 	current, missing := written, ""
-	// Each step either follows one dangling link or moves up one directory;
+	// Each step either follows one dangling link or moves up one component;
 	// the bound stops a loop of dangling links.
 	for step := 0; step < 255; step++ {
 		if resolved, err := filepath.EvalSymlinks(current); err == nil {
-			return filepath.Join(resolved, missing)
+			if hasParentStep(missing) {
+				return "", fmt.Errorf("%q has \"..\" after a directory that does not exist yet, so where it leads cannot be told; write it without \"..\"", path)
+			}
+			return filepath.Join(resolved, missing), nil
 		}
 		if info, err := os.Lstat(current); err == nil && info.Mode()&fs.ModeSymlink != 0 {
 			target, err := os.Readlink(current)
 			if err != nil {
-				return written
+				return filepath.Clean(written), nil
 			}
 			if !filepath.IsAbs(target) {
 				// The link exists, so its directory does: resolve it before
 				// joining, so that a ".." in the target is taken from the real
 				// directory.
-				parent := filepath.Dir(current)
+				parent, _, _ := splitLast(current)
 				if resolved, err := filepath.EvalSymlinks(parent); err == nil {
 					parent = resolved
 				}
-				target = filepath.Join(parent, target)
+				target = parent + string(filepath.Separator) + target
 			}
-			current = filepath.Clean(target)
+			current = target
 			continue
 		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return written
+		parent, last, ok := splitLast(current)
+		if !ok {
+			return filepath.Clean(written), nil
 		}
-		missing = filepath.Join(filepath.Base(current), missing)
+		if missing == "" {
+			missing = last
+		} else {
+			missing = last + string(filepath.Separator) + missing
+		}
 		current = parent
 	}
-	return written
+	return filepath.Clean(written), nil
+}
+
+// absolute makes path absolute without cleaning it on Unix (see physical).
+func absolute(path string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(path)
+	}
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return cwd + string(filepath.Separator) + path, nil
+}
+
+// splitLast splits an absolute path into its parent and its last component
+// as text, so a ".." stays a component. ok is false at the root.
+func splitLast(path string) (parent, last string, ok bool) {
+	volume := filepath.VolumeName(path)
+	rest := path[len(volume):]
+	end := len(rest)
+	for end > 0 && os.IsPathSeparator(rest[end-1]) {
+		end--
+	}
+	if end == 0 {
+		return path, "", false
+	}
+	start := end
+	for start > 0 && !os.IsPathSeparator(rest[start-1]) {
+		start--
+	}
+	parent = rest[:start]
+	for len(parent) > 1 && os.IsPathSeparator(parent[len(parent)-1]) {
+		parent = parent[:len(parent)-1]
+	}
+	if parent == "" {
+		parent = string(filepath.Separator)
+	}
+	return volume + parent, rest[start:end], true
+}
+
+// hasParentStep reports whether a relative path has a ".." component.
+func hasParentStep(path string) bool {
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r < 0x80 && os.IsPathSeparator(uint8(r)) }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // within reports whether path is base or below it.

@@ -228,6 +228,38 @@ func TestDirectorySeparationFollowsSymlinks(t *testing.T) {
 			cfg.KeyPath = filepath.Join(base, "sub-alias", "keys", "audit.key")
 			cfg.Archive.Dir = filepath.Join(base, "real", "archive")
 		}, keyGuard},
+		// The key is opened as written, not cleaned: on Unix the ".." goes up
+		// from where keys/alias points, so the key is archive/audit.key.
+		{"key path goes up from a link into the archive", func(t *testing.T, base string, cfg *Config) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows collapses \"..\" as text before it follows links")
+			}
+			mkdir(t, filepath.Join(base, "archive", "sub"))
+			mkdir(t, filepath.Join(base, "keys"))
+			link(t, filepath.Join("..", "archive", "sub"), filepath.Join(base, "keys", "alias"))
+			cfg.KeyPath = base + "/keys/alias/../audit.key"
+			inArchive := filepath.Join(base, "archive", "audit.key")
+			if err := os.WriteFile(inArchive, make([]byte, 32), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := os.Stat(cfg.KeyPath)
+			written, statErr := os.Stat(inArchive)
+			if err != nil || statErr != nil || !os.SameFile(opened, written) {
+				t.Fatalf("the key path does not open archive/audit.key: %v %v", err, statErr)
+			}
+		}, keyGuard},
+		{"key path with .. after a directory that does not exist yet", func(t *testing.T, base string, cfg *Config) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows collapses \"..\" as text before it follows links")
+			}
+			mkdir(t, filepath.Join(base, "volume"))
+			link(t, filepath.Join(base, "volume"), filepath.Join(base, "alias"))
+			cfg.KeyPath = base + "/alias/missing/../audit.key"
+		}, "where it leads cannot be told"},
+		{"key path with .. through real directories is accepted", func(t *testing.T, base string, cfg *Config) {
+			mkdir(t, filepath.Join(base, "data", "sub"))
+			cfg.KeyPath = base + string(filepath.Separator) + filepath.Join("data", "sub") + string(filepath.Separator) + ".." + string(filepath.Separator) + "audit.key"
+		}, ""},
 		{"alias pointing elsewhere is accepted", func(t *testing.T, base string, cfg *Config) {
 			mkdir(t, filepath.Join(base, "elsewhere"))
 			mkdir(t, filepath.Join(base, "archive"))

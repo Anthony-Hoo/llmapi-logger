@@ -123,7 +123,11 @@ func validateArchive(cfg Config) error {
 	}
 	// Compared as written and where the directories really are (overlap); the
 	// key file itself may be a link, so its real directory is checked too.
-	if overlap(dir, keyDir) || overlap(physical(dir), filepath.Dir(physical(cfg.KeyPath))) {
+	keyFile, err := physicalKey(cfg.KeyPath)
+	if err != nil {
+		return fmt.Errorf("archive.dir: %w", err)
+	}
+	if overlap(dir, keyDir) || overlap(physicalDir(dir), filepath.Dir(keyFile)) {
 		return errors.New("archive.dir must not be the directory of key_path, contain it or be inside it")
 	}
 	// P item 13: the staging directory holds ciphertext too.
