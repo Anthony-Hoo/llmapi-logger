@@ -114,7 +114,7 @@ func validateAuditStaging(audit AuditConfig, keyPath string) error {
 	}
 	keyFile, err := physicalKey(keyPath)
 	if err != nil {
-		return fmt.Errorf("audit.staging.dir: %w", err)
+		return err
 	}
 	// The key file itself may be a link, so its real directory is checked too.
 	if overlap(dir, keyDir) || overlap(physicalDir(dir), filepath.Dir(keyFile)) {
@@ -131,14 +131,14 @@ func overlap(a, b string) bool {
 	if within(a, b) || within(b, a) {
 		return true
 	}
-	// a and b are cleaned directories, or results of physical: no ".." is
-	// left that physical could refuse.
 	a, b = physicalDir(a), physicalDir(b)
 	return within(a, b) || within(b, a)
 }
 
 // physicalDir is physical for a directory the caller has cleaned, as the
-// staging and archive openers use it; nothing is left that physical refuses.
+// staging and archive openers use it. Only a dangling link whose text has
+// ".." after a missing directory is refused there; such a directory is then
+// compared as written, and the lexical check still covers it.
 func physicalDir(dir string) string {
 	resolved, err := physical(dir)
 	if err != nil {

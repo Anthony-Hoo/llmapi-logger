@@ -125,7 +125,7 @@ func validateArchive(cfg Config) error {
 	// key file itself may be a link, so its real directory is checked too.
 	keyFile, err := physicalKey(cfg.KeyPath)
 	if err != nil {
-		return fmt.Errorf("archive.dir: %w", err)
+		return err
 	}
 	if overlap(dir, keyDir) || overlap(physicalDir(dir), filepath.Dir(keyFile)) {
 		return errors.New("archive.dir must not be the directory of key_path, contain it or be inside it")
