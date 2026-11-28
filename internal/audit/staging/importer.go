@@ -175,10 +175,10 @@ func (stager *Stager) importFile(ctx context.Context, store Restorer, auditID, p
 		return stager.keepFile(auditID, path, CorruptSuffix, damage, result.Inserted)
 	case result.Outcome == storage.StagedRestoreNoAudit:
 		return stager.keepFile(auditID, path, OrphanSuffix, "no_audit", 0)
-	case result.Outcome == storage.StagedRestoreFinalized && (result.Missing != 0 || len(result.NoBody) != 0 || len(result.Discontinuous) != 0):
-		// The audit was finalized without some of these chunks (their
-		// insertion at recovery was rejected). A finalized audit is never
-		// changed, so the file is the only copy: keep it.
+	case result.Outcome == storage.StagedRestoreFinalized && result.Incomplete():
+		// The audit was finalized without some of these chunks (recovery
+		// could not insert them). A finalized audit is never changed, so the
+		// file is the only copy: keep it.
 		return stager.keepFile(auditID, path, OrphanSuffix, "finalized_without_chunks", 0)
 	case result.Outcome == storage.StagedRestoreImported && len(result.NoBody) != 0:
 		return stager.keepFile(auditID, path, OrphanSuffix, "no_body_row", result.Inserted)

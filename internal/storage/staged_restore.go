@@ -49,13 +49,23 @@ type StagedChunkRestoreResult struct {
 	Missing int
 }
 
+// Incomplete reports that the database lacks chunks of the file and has no
+// other copy of them: a stage without a body row, chunks that do not continue
+// the stored ones, or chunks a finalized audit never received. The import
+// keeps such a file, and so does the writer's recovery of a failed final
+// commit. Borrowed and Present chunks are not lacking.
+func (result StagedChunkRestoreResult) Incomplete() bool {
+	return result.Missing != 0 || len(result.NoBody) != 0 || len(result.Discontinuous) != 0
+}
+
 // StagedChunkHolder is implemented by the chunk source of a commit some of
 // whose chunks are staged locally (internal/audit). When the commit fails for
 // good, the store remembers the holder with the failure and, when its
 // recovery finalizes the audit as failed, first inserts StagedChunks under
 // their body rows by the rules of StagedRestorePlan, in the same
 // transaction; once that transaction has committed it calls ReleaseStaged,
-// which removes the staging file. StagedChunks reads the chunks from the
+// which removes the staging file, unless some chunks could not be inserted
+// (the insert was rejected, or the result is Incomplete). StagedChunks reads the chunks from the
 // staging file (positions, not ciphertext held by the store) and skips any
 // it cannot read.
 type StagedChunkHolder interface {

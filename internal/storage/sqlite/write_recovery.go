@@ -378,13 +378,16 @@ func (store *Store) holdStaged(auditID string, source ChunkSource) {
 // under their body rows, before the audit is finalized as failed, so that
 // finalizeIncompleteCapture accounts for them like any stored chunk. Only
 // chunks that continue a body's stored chunks are inserted. When that fails
-// on its own (a rejected chunk), the audit is finalized without them and
-// the staging file is kept, so the next start keeps it as an orphan.
+// on its own (a rejected chunk), the audit is finalized without them; when
+// some chunks have no place (a stage without a body row, a chunk that does
+// not continue the stored ones), the audit is finalized with the others. In
+// both cases the staging file is kept, so the next start keeps it as an
+// orphan.
 func (store *Store) insertRecoveredStaged(tx *sql.Tx, auditID string, holder storage.StagedChunkHolder) error {
 	if _, err := tx.Exec("SAVEPOINT capture_staged"); err != nil {
 		return err
 	}
-	_, err := insertStagedChunks(tx, auditID, holder.StagedChunks())
+	result, err := insertStagedChunks(tx, auditID, holder.StagedChunks())
 	if err != nil {
 		if !canIsolateWriteError(err) {
 			return err
@@ -392,13 +395,23 @@ func (store *Store) insertRecoveredStaged(tx *sql.Tx, auditID string, holder sto
 		if _, rollbackErr := tx.Exec("ROLLBACK TO capture_staged"); rollbackErr != nil {
 			return rollbackErr
 		}
+	}
+	if err != nil || result.Incomplete() {
 		if store.stagedNotRecovered == nil {
 			store.stagedNotRecovered = make(map[string]bool)
 		}
 		store.stagedNotRecovered[auditID] = true
 		if store.logger != nil {
-			store.logger.Warn("audit staged chunks not recovered", "audit_id", auditID,
-				"error_category", "staged_recovery_failed", "storage_error", ErrorClass(err))
+			attributes := []any{"audit_id", auditID, "error_category", "staged_recovery_failed"}
+			switch {
+			case err != nil:
+				attributes = append(attributes, "storage_error", ErrorClass(err))
+			case len(result.Discontinuous) != 0:
+				attributes = append(attributes, "reason", "discontinuous_chunks")
+			default:
+				attributes = append(attributes, "reason", "no_body_row")
+			}
+			store.logger.Warn("audit staged chunks not recovered", attributes...)
 		}
 	}
 	_, err = tx.Exec("RELEASE capture_staged")

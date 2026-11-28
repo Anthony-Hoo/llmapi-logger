@@ -241,7 +241,7 @@ Body 标为故障，阶段 partial，`capture_status` 为 partial，raw 保留 `
 
 1. **重试救不回检查点丢在失败批次里的 audit。** 检查点所在批次失败时，writer 把它记进恢复表；该 audit 的 `CommitAudit` 在终结之前先写这些失败标记（`prepareFinalization`），所以即使重试的提交成功，audit 也以 failed 终结。快请求的检查点常与它的提交同批，故障期间发出的检查点也是这样。
 2. **响应大时 `Finish` 更慢，响应小时更快。** 响应侧保留的块在 `Finish` 时才压缩加密（请求侧已在检查点 1 封好），分块响应和 HTTP/2 响应的结束（晚于终结提交的那几类）随之推后这段时间；另一方面 unified 的终结只有一个 writer 操作。实测见设计文档实施记录 R.7：PostgreSQL 上响应为几十到一百多 kB 的合成负载，`Finish` 的 p50 从 18–21 ms 降到 13–14 ms；SQLite 上单条流式响应 8 MiB 时从 26 ms 升到 38 ms，16 MiB 时从 16 ms 升到 68 ms，64 MiB 时从 24 ms 升到 153 ms。
-3. **最终失败的提交丢掉仍在内存里的那部分 Body。** 最终失败时会话把暂存文件留下（`Stager.Keep`），存储把这次失败连同对暂存块的引用（文件位置，不是密文，`storage.StagedChunkHolder`）记进恢复表。存储恢复可写之后，writer 恢复（`recoverCaptureEntry`，每 5 秒一轮，进程关闭时还有一轮）在把 audit 以 failed 终结的同一个事务里，先把这些块插到各自的 Body 行下（`insertStagedChunks`，规则同启动导入：只插接得上库里已有块的、Body 行属于自己的），`finalizeIncompleteCapture` 再像对待其他已存的块一样按它们收尾长度和块数；事务提交之后才删除文件。插入被单独拒绝时（例如块被约束拒绝），audit 照样以 failed 终结，文件保留，记 `audit staged chunks not recovered`，下次启动把它改名为 `.orphan`。进程在这之前停下时，下次启动的导入把块插进仍未终结的 audit，再由 `RecoverInterruptedAudits` 以 interrupted 终结。与 legacy 在同样故障下相比：会话还在内存里的部分（每个阶段最多 `stage_bytes`，通常是最后不足一块的尾部）丢失；响应对在 `Finish` 时才定，提交失败后 `response_sent` 只有检查点 2 写的阶段行、没有 Body 行；legacy 则丢掉与它失败的 `FinishAudit` 同批的那些异步写，其余的块都在。提交根本没有发出（版本 2 的块封不出来，或入队前的校验失败）时没有记入恢复表，文件留给下次启动导入。
+3. **最终失败的提交丢掉仍在内存里的那部分 Body。** 最终失败时会话把暂存文件留下（`Stager.Keep`），存储把这次失败连同对暂存块的引用（文件位置，不是密文，`storage.StagedChunkHolder`）记进恢复表。存储恢复可写之后，writer 恢复（`recoverCaptureEntry`，每 5 秒一轮，进程关闭时还有一轮）在把 audit 以 failed 终结的同一个事务里，先把这些块插到各自的 Body 行下（`insertStagedChunks`，规则同启动导入：只插接得上库里已有块的、Body 行属于自己的），`finalizeIncompleteCapture` 再像对待其他已存的块一样按它们收尾长度和块数；事务提交之后才删除文件。插入被单独拒绝时（例如块被约束拒绝），audit 不带这些块照样以 failed 终结；有块放不进去时（阶段没有 Body 行，或块接不上库里已有的，例如中间一块读不出来被跳过，判定与启动导入相同，`StagedChunkRestoreResult.Incomplete`），放得进去的照常插入，audit 同样以 failed 终结。两种情况都保留文件，记 `audit staged chunks not recovered`，下次启动把它改名为 `.orphan`。合并的重复阶段借用来源的块、库里已有的块不算放不进去，文件照常删除。进程在这之前停下时，下次启动的导入把块插进仍未终结的 audit，再由 `RecoverInterruptedAudits` 以 interrupted 终结。与 legacy 在同样故障下相比：会话还在内存里的部分（每个阶段最多 `stage_bytes`，通常是最后不足一块的尾部）丢失；响应对在 `Finish` 时才定，提交失败后 `response_sent` 只有检查点 2 写的阶段行、没有 Body 行；legacy 则丢掉与它失败的 `FinishAudit` 同批的那些异步写，其余的块都在。提交根本没有发出（版本 2 的块封不出来，或入队前的校验失败）时没有记入恢复表，文件留给下次启动导入。
 
 ### 13.6 启动导入
 
@@ -250,7 +250,7 @@ Body 标为故障，阶段 partial，`capture_status` 为 partial，raw 保留 `
 | 情形 | 处理 |
 | --- | --- |
 | audit 已终结，文件里的块库里都有（提交之后、或恢复写入失败提交的暂存块之后，删文件之前停了） | 只删文件 |
-| audit 已终结，但缺文件里的块（恢复插入时被拒绝） | 不改动已终结的 audit，文件改名为 `.orphan` |
+| audit 已终结，但缺文件里的块（恢复插入时被拒绝，或有块放不进去） | 不改动已终结的 audit，文件改名为 `.orphan` |
 | 没有这条 audit | 改名为 `.orphan` |
 | 某个阶段有块却没有 Body 行（落暂存时的检查点丢了） | 导入其他阶段，文件改名为 `.orphan` |
 | 正常 | 逐条校验 CRC、块元数据、AEAD，以及每个阶段的 seq、offset 向前推进；插入接着库里已有块的那些，然后删文件 |
