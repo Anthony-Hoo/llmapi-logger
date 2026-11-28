@@ -184,7 +184,7 @@ func (session *Session) finish() error {
 		}
 	}
 	persisted, commitErr := commitWithRetries(commit)
-	session.releaseStaged(commitErr == nil)
+	session.releaseStaged(commitErr == nil && persisted.CaptureStatus != storage.CaptureFailed)
 	if err := commitErr; err != nil {
 		writeErrors = append(writeErrors, fmt.Errorf("commit audit: %w", err))
 		captureStatus = storage.CapturePartial
@@ -229,12 +229,16 @@ func (session *Session) finish() error {
 }
 
 // releaseStaged ends the session's use of its staging file once the commit
-// is decided. An acknowledged commit holds every staged chunk, so the file is
-// removed (F.5). When the commit failed for good, the file stays: the store
-// remembered the staged chunks with the failure (storage.StagedChunkHolder)
-// and inserts them when its recovery finalizes the audit as failed, then
-// removes the file; if the process stops first, the next start imports
-// them before recovering the audit.
+// is decided. An acknowledged commit of a capture that is not failed holds
+// every staged chunk, so the file is removed (F.5). An acknowledged commit of
+// a failed capture may have left out the chunks of a stage whose body row an
+// earlier write lost (both stores skip them), so the file stays until the
+// next start, whose import removes it when the audit has every staged chunk
+// and keeps it as .orphan otherwise. When the commit failed for good, the
+// file stays too: the store remembered the staged chunks with the failure
+// (storage.StagedChunkHolder) and inserts them when its recovery finalizes
+// the audit as failed, then removes the file; if the process stops first, the
+// next start imports them before recovering the audit.
 func (session *Session) releaseStaged(committed bool) {
 	session.mu.Lock()
 	staged := session.stagedChunks

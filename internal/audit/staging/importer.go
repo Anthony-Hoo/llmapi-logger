@@ -56,9 +56,10 @@ type ImportReport struct {
 // is staged. Each file is handled on its own:
 //
 //   - audit finalized with every chunk stored (stopped after its commit, or
-//     after recovery stored the chunks of a failed commit, before cleanup):
-//     removed; finalized without some of them: renamed .orphan, as a
-//     finalized audit is never changed;
+//     after recovery stored the chunks of a failed commit, before cleanup;
+//     or kept by the session after an acknowledged commit of a failed
+//     capture): removed; finalized without some of them: renamed .orphan, as
+//     a finalized audit is never changed;
 //   - no audit row: renamed .orphan;
 //   - a stage whose body row is missing (the checkpoint written when the
 //     stage first spilled was lost): the other stages are imported and the

@@ -239,6 +239,76 @@ func runFailedCommit(t *testing.T, backend failureBackend, restart, isolated boo
 	return outcome
 }
 
+// The spill checkpoint of the response is rejected in the writer: the audit
+// is failed, its response stage has no body row, and the final commit is
+// acknowledged without the staged response chunks. The session keeps the
+// staging file, the only copy of those chunks, and the next start keeps it as
+// .orphan without changing the finalized audit.
+func TestAcknowledgedFailedCommitKeepsSkippedStagedChunks(t *testing.T) {
+	rejectSpill := map[string]string{
+		"sqlite": `CREATE TRIGGER reject_spill BEFORE INSERT ON body_streams
+			WHEN NEW.stage = 'response_received_from_newapi' BEGIN SELECT RAISE(ABORT, 'rejected by test'); END`,
+		"postgres": `CREATE FUNCTION reject_spill_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rejected by test' USING ERRCODE = '23514'; END $$;
+			CREATE TRIGGER reject_spill BEFORE INSERT ON body_streams FOR EACH ROW
+			WHEN (NEW.stage = 'response_received_from_newapi') EXECUTE FUNCTION reject_spill_fn()`,
+	}
+	for _, backend := range failureBackends() {
+		t.Run(backend.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			directory := t.TempDir()
+			cfg := testConfig(t)
+			cfg.KeyPath = filepath.Join(directory, "key", "audit.key")
+			backend.database(t, &cfg, directory)
+			cfg.Mode = audit.ModeAvailable
+			cfg.Audit.Memory.StageBytes = 1 << 20
+			cfg.Audit.Staging.Dir = filepath.Join(directory, "staging")
+			runtime := backend.assemble(ctx, cfg)
+			if runtime.store == nil {
+				t.Fatal("audit store did not open")
+			}
+			execRaw(t, backend, cfg, rejectSpill[backend.name])
+			session, err := driveOverBudget(t, runtime.manager, overBudgetResponse())
+			if err != nil {
+				t.Fatalf("commit not acknowledged: %v", err)
+			}
+			id := session.ID()
+			runtime.stager.Flush()
+			snapshot, err := backend.snapshot(ctx, runtime.store, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, chunk := range snapshot.Chunks {
+				if chunk.Stage == storage.StageResponseReceived {
+					t.Fatalf("response chunk stored: %+v", chunk)
+				}
+			}
+			if snapshot.Audit.EndedAtNS == nil || snapshot.Audit.CaptureStatus != storage.CaptureFailed || runtime.stager.Stats().Records == 0 {
+				t.Fatalf("audit %+v, staging %+v", snapshot.Audit, runtime.stager.Stats())
+			}
+			if _, err := os.Stat(filepath.Join(cfg.Audit.Staging.Dir, id+".stg")); err != nil {
+				t.Fatalf("staging file not kept: %v", err)
+			}
+			_ = runtime.stager.Close()
+			_ = runtime.store.Close()
+			runtime = backend.assemble(ctx, cfg)
+			if runtime.store == nil {
+				t.Fatal("restart did not open the store")
+			}
+			defer runtime.store.Close()
+			defer runtime.stager.Close()
+			entries, _ := os.ReadDir(cfg.Audit.Staging.Dir)
+			if len(entries) != 1 || entries[0].Name() != id+".orphan" {
+				t.Fatalf("staging directory holds %v", entries)
+			}
+			after, err := backend.snapshot(ctx, runtime.store, id)
+			if err != nil || after.Audit.CaptureStatus != storage.CaptureFailed || len(after.Chunks) != len(snapshot.Chunks) {
+				t.Fatalf("finalized audit changed: %+v, %d chunks (%v)", after.Audit, len(after.Chunks), err)
+			}
+		})
+	}
+}
+
 // The final commit of an audit with staged chunks fails on every attempt.
 // Once the store can write again its staged chunks are stored under their
 // body rows before the audit is finalized as failed, raw is kept in full,

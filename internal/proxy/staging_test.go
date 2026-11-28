@@ -183,6 +183,17 @@ func (stager keepingStager) Discard(auditID string) { stager.Stager.Keep(auditID
 // the staging import, then today's recovery, then the payload check.
 func restartWithImport(t *testing.T, run *eqRun, dir string, wantRecovered int) staging.ImportReport {
 	t.Helper()
+	report := reopenWithImport(t, run, dir, wantRecovered)
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("staging left %v", entries)
+	}
+	return report
+}
+
+// reopenWithImport is restartWithImport without the check that the staging
+// directory ends empty.
+func reopenWithImport(t *testing.T, run *eqRun, dir string, wantRecovered int) staging.ImportReport {
+	t.Helper()
 	run.worker.Close()
 	if err := run.store.Close(); err != nil {
 		t.Fatal(err)
@@ -207,10 +218,81 @@ func restartWithImport(t *testing.T, run *eqRun, dir string, wantRecovered int) 
 		t.Fatalf("integrity after recovery: %v", err)
 	}
 	run.store = reopened
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Fatalf("staging left %v", entries)
-	}
 	return report
+}
+
+// An acknowledged commit of a failed capture may have skipped staged chunks:
+// both stores leave out the chunks of a stage whose body row is missing (the
+// spill checkpoint was rejected in the writer). The session keeps its staging
+// file then, and the next start decides: it removes the file when the audit
+// has every staged chunk and keeps it as .orphan when it does not. A healthy
+// audit's file is removed after the commit, as before.
+func TestAcknowledgedFailedCaptureKeepsStagingFile(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		trigger string
+		kept    bool // the file is still there after the commit
+		orphan  bool // and the next start keeps it as .orphan
+	}{
+		{name: "healthy"},
+		{name: "failed, every staged chunk stored", kept: true,
+			trigger: `CREATE TRIGGER reject_inbound BEFORE INSERT ON http_stages
+				WHEN NEW.stage = 'request_for_newapi_received_from_nginx' BEGIN SELECT RAISE(ABORT, 'rejected by test'); END`},
+		{name: "spill checkpoint rejected", kept: true, orphan: true,
+			trigger: `CREATE TRIGGER reject_spill BEFORE INSERT ON body_streams
+				WHEN NEW.stage = 'response_received_from_newapi' BEGIN SELECT RAISE(ABORT, 'rejected by test'); END`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), "staging")
+			stager := openEqStager(t, dir, staging.Options{})
+			unified := newEqRun(t, audit.Options{StageBytes: stagingTestBudget, Stager: stager}, nil)
+			unified.noParse = true
+			if test.trigger != "" {
+				execSQL(t, unified.dbPath, test.trigger)
+			}
+			_, id := unified.send(largeResponseExchange(t, 6<<20))
+			stager.Flush()
+			snapshot, err := unified.store.Snapshot(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := 0
+			for _, chunk := range snapshot.Chunks {
+				if chunk.Stage == storage.StageResponseReceived {
+					stored++
+				}
+			}
+			if failed := snapshot.Audit.CaptureStatus == storage.CaptureFailed; failed != (test.trigger != "") || snapshot.Audit.EndedAtNS == nil ||
+				(stored == 0) != test.orphan {
+				t.Fatalf("audit %s ended %v with %d response chunks", snapshot.Audit.CaptureStatus, snapshot.Audit.EndedAtNS != nil, stored)
+			}
+			_, statErr := os.Stat(filepath.Join(dir, id+staging.Suffix))
+			if (statErr == nil) != test.kept {
+				t.Fatalf("staging file after the commit: %v", statErr)
+			}
+			if used := unified.manager.MemoryInUse(); used != 0 {
+				t.Fatalf("budget holds %d bytes", used)
+			}
+			_ = stager.Close()
+			report := reopenWithImport(t, unified, dir, 0)
+			entries, _ := os.ReadDir(dir)
+			switch {
+			case !test.kept:
+				if report.Files != 0 || len(entries) != 0 {
+					t.Fatalf("import %+v, staging %v", report, entries)
+				}
+			case test.orphan:
+				if report.Orphaned != 1 || report.Inserted != 0 || len(entries) != 1 || entries[0].Name() != id+staging.OrphanSuffix {
+					t.Fatalf("import %+v, staging %v", report, entries)
+				}
+			default:
+				if report.Removed != 1 || report.Inserted != 0 || len(entries) != 0 {
+					t.Fatalf("import %+v, staging %v", report, entries)
+				}
+			}
+		})
+	}
 }
 
 // Design I.2 with staging (B.7 rows 2 and 4): the process dies with chunks

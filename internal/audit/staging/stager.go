@@ -483,9 +483,11 @@ func (stager *Stager) Discard(auditID string) {
 }
 
 // Keep ends the session's use of an audit's file but leaves it on disk: the
-// commit did not succeed. The store that remembered the failure inserts the
-// staged chunks when it finalizes the audit and then calls Discard; if the
-// process stops first, the next start imports them. Queued records are still
+// commit did not succeed, or it was acknowledged for a failed capture and may
+// have left staged chunks out. After a failed commit the store that
+// remembered the failure inserts the staged chunks when it finalizes the
+// audit and then calls Discard; otherwise, or if the process stops first, the
+// next start imports the file. Queued records are still
 // written, and records whose write failed keep their ciphertext in memory, so
 // every staged chunk stays readable until Discard. The file keeps counting
 // against MaxBytes. It is idempotent.
