@@ -228,14 +228,16 @@ func (runner *Runner) catchUpDue(ctx context.Context) bool {
 	return last == nil || runner.options.Now().Sub(time.Unix(0, last.StartedAtNS)) > catchUpAge
 }
 
-// untilNextRun is sessionanalysis.Runner's algorithm: today's run_at in the
-// zone, or tomorrow's once it has passed.
+// untilNextRun is today's run_at in the zone, or tomorrow's once it has
+// passed. Tomorrow's is built from run_at again, not by adding a day to
+// today's: on a spring-forward date time.Date shifts a run_at that does not
+// exist, and AddDate would carry the shifted hour into the next day.
 func (runner *Runner) untilNextRun() time.Duration {
 	location := runner.options.Location
 	now := runner.options.Now().In(location)
 	next := time.Date(now.Year(), now.Month(), now.Day(), runner.hour, runner.minute, 0, 0, location)
 	if !next.After(now) {
-		next = next.AddDate(0, 0, 1)
+		next = time.Date(now.Year(), now.Month(), now.Day()+1, runner.hour, runner.minute, 0, 0, location)
 	}
 	return next.Sub(now)
 }

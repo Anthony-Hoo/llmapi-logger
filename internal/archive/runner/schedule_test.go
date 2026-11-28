@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,50 @@ func TestUntilNextRunUsesTheConfiguredZone(t *testing.T) {
 	h.clock.now = time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC)
 	if wait := h.runner().untilNextRun(); wait != 24*time.Hour {
 		t.Fatalf("wait %v", wait)
+	}
+}
+
+// H.1 across daylight saving time: each run is followed by the next day's
+// run_at, never by a second run the same day. On the spring-forward date
+// run_at does not exist and time.Date shifts it; the shift must not carry into
+// the following day.
+func TestUntilNextRunAcrossDaylightSavingTime(t *testing.T) {
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("time zone database unavailable: %v", err)
+	}
+	for _, test := range []struct {
+		name  string
+		runAt string
+		from  time.Time
+		want  []string
+	}{
+		{"spring forward", "02:30", time.Date(2026, 3, 7, 12, 0, 0, 0, newYork),
+			[]string{"2026-03-08 01:30 EST", "2026-03-09 02:30 EDT", "2026-03-10 02:30 EDT"}},
+		{"spring forward after the shifted time", "02:30", time.Date(2026, 3, 8, 1, 45, 0, 0, newYork),
+			[]string{"2026-03-09 02:30 EDT", "2026-03-10 02:30 EDT"}},
+		{"fall back", "01:30", time.Date(2026, 10, 31, 12, 0, 0, 0, newYork),
+			[]string{"2026-11-01 01:30 EDT", "2026-11-02 01:30 EST", "2026-11-03 01:30 EST"}},
+		{"fall back after the transition", "02:30", time.Date(2026, 10, 31, 12, 0, 0, 0, newYork),
+			[]string{"2026-11-01 02:30 EST", "2026-11-02 02:30 EST"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.options.Location = newYork
+			h.options.RunAt = test.runAt
+			h.clock.now = test.from
+			runner := h.runner()
+			var got []string
+			for range test.want {
+				next := h.clock.now.Add(runner.untilNextRun())
+				got = append(got, next.In(newYork).Format("2006-01-02 15:04 MST"))
+				// The run takes five minutes; the next wait is computed then.
+				h.clock.now = next.Add(5 * time.Minute)
+			}
+			if strings.Join(got, ", ") != strings.Join(test.want, ", ") {
+				t.Fatalf("runs %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 
