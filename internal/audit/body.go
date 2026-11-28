@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"llmapi-logger/internal/bodycodec"
 	"llmapi-logger/internal/parser/streamterminal"
@@ -81,6 +82,9 @@ type observedReadCloser struct {
 	closeOnce   sync.Once
 	closeErr    error
 	trailerOnce sync.Once
+	// ended is set once the underlying body returned io.EOF; every later
+	// Read returns io.EOF without reading it again.
+	ended atomic.Bool
 }
 
 func newObservedReadCloser(underlying io.ReadCloser, session *Session, stage string, trailers func() http.Header) io.ReadCloser {
@@ -88,7 +92,22 @@ func newObservedReadCloser(underlying io.ReadCloser, session *Session, stage str
 }
 
 func (reader *observedReadCloser) Read(buffer []byte) (int, error) {
+	// io.EOF is final. The proxy's transport reads a request body once more
+	// after the bytes its Content-Length announced (net/http transfer.go,
+	// the nextra read), and net/http's server closes the inbound body when
+	// the handler starts writing the response. When the upstream answers
+	// before that last read, the read hits the closed body: the error
+	// ("invalid Read on closed Body") reaches the transport as a request
+	// body read error, and the transport closes the connection under the
+	// response it is still reading, which cuts the response the client gets.
+	// The body already ended, so the read is answered here.
+	if reader.ended.Load() {
+		return 0, io.EOF
+	}
 	count, err := reader.underlying.Read(buffer)
+	if err == io.EOF {
+		reader.ended.Store(true)
+	}
 	observedCount := count
 	if observedCount < 0 {
 		observedCount = 0
