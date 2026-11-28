@@ -593,6 +593,23 @@ func TestGapExportStopsAtTheDeadline(t *testing.T) {
 	if next.DeadlineReached || next.ExportedGaps != 1 || next.Removal.RemovedGaps != int64(total) || len(h.store.gaps) != 0 {
 		t.Fatalf("next run exported %d gaps, removed %d, %d left", next.ExportedGaps, next.Removal.RemovedGaps, len(h.store.gaps))
 	}
+
+	// export_only has no removal phase: the gap export alone reports the
+	// deadline.
+	exportOnly := newHarness(t)
+	for index := 1; index <= total; index++ {
+		exportOnly.store.gaps = append(exportOnly.store.gaps, archive.Gap{ID: int64(index), StartedAtNS: baseTimeNS + int64(index),
+			EndedAtNS: baseTimeNS + int64(index) + 10, Reason: "queue_full", RequestCount: 1, CreatedAtNS: baseTimeNS + int64(index) + 11})
+	}
+	exportOnly.options.Step = func(step string) error {
+		if step == StepBeforeSeal {
+			exportOnly.clock.advance(2 * time.Hour)
+		}
+		return nil
+	}
+	if result := exportOnly.mustRun(); !result.DeadlineReached || result.ExportedGaps != int64(gapBundleLimit) {
+		t.Fatalf("export_only exported %d gaps, deadline reached %v", result.ExportedGaps, result.DeadlineReached)
+	}
 }
 
 // A deferred audit is looked at again by id, outside the cutoff-bounded
