@@ -436,7 +436,8 @@ func (stager *Stager) Stage(chunk storage.BodyChunk) (*Ref, error) {
 
 // Discard drops what is staged for an audit and removes its file. The
 // session calls it once its commit is acknowledged; records still queued are
-// not written. It is idempotent.
+// not written. It is idempotent. A file it cannot remove stays counted
+// against MaxBytes until the process restarts.
 func (stager *Stager) Discard(auditID string) {
 	stager.mu.Lock()
 	file := stager.files[auditID]
@@ -458,7 +459,18 @@ func (stager *Stager) Discard(auditID string) {
 		removeErr = stager.removeFile(file.path)
 	}
 	file.mu.Unlock()
-	stager.used -= file.reserved
+	// A file that could not be removed is still on disk and keeps counting
+	// against MaxBytes (its size, or the reservation when that cannot be
+	// read). Nothing retries the removal: the bytes stay counted until the
+	// next start recounts the directory and the import handles the file.
+	released := file.reserved
+	if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+		released = 0
+		if info, err := os.Lstat(file.path); err == nil && info.Size() < file.reserved {
+			released = file.reserved - info.Size()
+		}
+	}
+	stager.used -= released
 	stager.noSpace.Store(false)
 	budget := stager.currentBudget()
 	stager.mu.Unlock()

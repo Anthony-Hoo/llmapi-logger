@@ -55,7 +55,7 @@ parser 的两个码：`parser normalization failed`（`error_code=normalize_pani
 | `audit capture degraded` | `audit_id`、`route_id`、`stage=request_for_newapi_received_from_nginx`、`error_code=start_stage_failed` | 起始行已提交、入站阶段行被拒绝（`ErrInboundStageNotStored`，模块 03 §13.9） |
 | `audit capture degraded` | `audit_id`、`route_id`、`error_code=finish_audit_failed` | `CommitAudit` 连同重试最终失败（与已删去的 legacy 路径上 `FinishAudit` 失败时是同一条） |
 | `audit staging write failed` | `audit_id`、`error_code=capture_budget_exhausted`（目录或磁盘满）或 `staging_write_failed` | 暂存 writer 写或 fsync 一个文件失败；码与之后被拒绝的阶段上的错误码相同（设计 F.6） |
-| `audit staging file not removed` | `audit_id`、`error_category=staging_remove_failed`、`reason`（`not_found`、`permission_denied`、`no_space`、`io_error`） | 提交后、恢复后或导入后删除暂存文件失败 |
+| `audit staging file not removed` | `audit_id`、`error_category=staging_remove_failed`、`reason`（`not_found`、`permission_denied`、`no_space`、`io_error`） | 提交后、恢复后或导入后删除暂存文件失败。除 `not_found` 外，留下的文件继续计入 `max_bytes`，不重试删除，直到下次启动重新统计目录、由导入处理 |
 | `audit staged chunks not recovered` | `audit_id`、`error_category=staged_recovery_failed`，以及 `storage_error`（插入被拒绝）或 `reason`（`no_body_row`、`discontinuous_chunks`：有块放不进去） | 终结提交最终失败后，writer 恢复插入暂存块时被拒绝，或有块没有 Body 行、接不上库里已有的块；audit 照常以 failed 终结，文件保留，下次启动改名为 `.orphan`（模块 03 §13.5） |
 | `audit staging import completed` | `files`、`removed`、`orphaned`、`corrupt`、`unreadable`、`inserted_chunks`、`ignored_entries` | 启动导入结束，目录里有文件时（Info） |
 | `audit staging file imported` | `audit_id`、`outcome`、`inserted_chunks`、`present_chunks`、`torn_tail` | 一个文件导入完并删除（Info） |

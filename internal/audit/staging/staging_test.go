@@ -254,6 +254,48 @@ func TestWriteFailures(t *testing.T) {
 	}
 }
 
+// A file Discard could not remove is still on disk: it keeps counting against
+// MaxBytes, until the next start recounts the directory. A file that is
+// already gone counts no more.
+func TestFailedRemovalStaysCharged(t *testing.T) {
+	cipher := testCipher(t)
+	dir := stagingDir(t)
+	chunk := sealChunk(t, cipher, "apx_stuck", storage.StageRequestReceived, 0, 0, bytes.Repeat([]byte("x"), 4096))
+	options := Options{MaxBytes: int64(len(chunk.DataEnc)) + 100}
+	stager := openStager(t, dir, options)
+	if _, err := stager.Stage(chunk); err != nil {
+		t.Fatal(err)
+	}
+	stager.Flush()
+	stager.removeFile = func(path string) error { return &os.PathError{Op: "remove", Path: path, Err: syscall.EACCES} }
+	stager.Discard("apx_stuck")
+	info, err := os.Stat(filepath.Join(dir, "apx_stuck"+Suffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := stager.Stats().UsedBytes; used != info.Size() {
+		t.Fatalf("used %d with a %d-byte file left", used, info.Size())
+	}
+	next := sealChunk(t, cipher, "apx_next", storage.StageRequestReceived, 0, 0, bytes.Repeat([]byte("y"), 4096))
+	if _, err := stager.Stage(next); !errors.Is(err, ErrFull) {
+		t.Fatalf("staged past max_bytes beside a file that is still there: %v", err)
+	}
+	if fresh := openStager(t, dir, options); fresh.Stats().UsedBytes != info.Size() {
+		t.Fatalf("next start counts %d", fresh.Stats().UsedBytes)
+	}
+
+	gone := openStager(t, stagingDir(t), options)
+	if _, err := gone.Stage(next); err != nil {
+		t.Fatal(err)
+	}
+	gone.Flush()
+	gone.removeFile = func(path string) error { return &os.PathError{Op: "remove", Path: path, Err: syscall.ENOENT} }
+	gone.Discard("apx_next")
+	if used := gone.Stats().UsedBytes; used != 0 {
+		t.Fatalf("used %d after the file was found gone", used)
+	}
+}
+
 func TestKeepLeavesTheFile(t *testing.T) {
 	cipher := testCipher(t)
 	stager := openStager(t, stagingDir(t), Options{})
