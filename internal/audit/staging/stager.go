@@ -81,8 +81,10 @@ type Stats struct {
 
 // Stager writes sealed chunks to one file per audit with a background writer
 // that groups records for up to BatchDelay and syncs every file it wrote once
-// per batch. Staging never blocks the caller: a full queue, a full directory
-// or a failed write refuse the next chunk instead.
+// per batch. Staging never blocks the caller: the writer holds no lock that
+// Stage takes while it writes or syncs, and a full queue, a full directory or
+// a failed write refuse the next chunk instead. A stuck disk therefore fills
+// the write queue and the budget, and Stage then refuses with ErrFull.
 type Stager struct {
 	dir     string
 	cipher  security.Cipher
@@ -113,15 +115,22 @@ type Stager struct {
 	records      atomic.Int64
 }
 
+// stagedFile has two locks so that staging never waits for the disk. io is
+// held across every create, write, sync, close and removal of the file and
+// guards handle and created; mu guards the rest and is never held across
+// file I/O. Lock order: io before mu, and Stager.mu before mu; io is never
+// taken while Stager.mu or mu is held.
 type stagedFile struct {
 	stager  *Stager
 	auditID string
 	path    string
 
-	mu     sync.Mutex
+	io     sync.Mutex
 	handle *os.File
 	// created: the file exists on disk (it may have failed afterwards).
 	created bool
+
+	mu sync.Mutex
 	// size is the end of the last accepted record; reserved is what the file
 	// counts against MaxBytes.
 	size     int64
@@ -160,21 +169,31 @@ func (ref *Ref) Metadata() storage.BodyChunk { return ref.meta }
 func (ref *Ref) Size() int64 { return ref.record.length }
 
 // Chunk returns the sealed chunk, from memory or from its file. It never
-// waits for the writer.
+// waits for the writer: a record is read from the file only once the writer
+// has written it, through a handle of its own and without the file's locks.
+// The session reads its chunks before it calls Discard, so a read does not
+// race the removal.
 func (ref *Ref) Chunk() (storage.BodyChunk, error) {
 	file := ref.record.file
 	file.mu.Lock()
-	defer file.mu.Unlock()
-	if file.removed {
+	removed, data := file.removed, ref.record.data
+	file.mu.Unlock()
+	if removed {
 		return storage.BodyChunk{}, ErrRemoved
 	}
 	chunk := ref.meta
-	if data := ref.record.data; data != nil {
+	if data != nil {
 		chunk.DataEnc = data
 		return chunk, nil
 	}
 	handle, err := os.Open(file.path)
 	if err != nil {
+		file.mu.Lock()
+		removed := file.removed
+		file.mu.Unlock()
+		if removed {
+			return storage.BodyChunk{}, ErrRemoved
+		}
 		return storage.BodyChunk{}, fmt.Errorf("staging: open %s: %w", file.auditID, err)
 	}
 	defer handle.Close()
@@ -438,38 +457,46 @@ func (stager *Stager) Stage(chunk storage.BodyChunk) (*Ref, error) {
 // session calls it once its commit is acknowledged; records still queued are
 // not written. It is idempotent. A file it cannot remove stays counted
 // against MaxBytes until the process restarts.
+//
+// The removal waits only for the writer's I/O on this audit's file, never
+// under Stager.mu: other audits keep staging meanwhile, and the file's bytes
+// stay counted until it is gone.
 func (stager *Stager) Discard(auditID string) {
 	stager.mu.Lock()
 	file := stager.files[auditID]
 	delete(stager.files, auditID)
+	stager.mu.Unlock()
 	if file == nil {
-		stager.mu.Unlock()
 		return
 	}
 	file.mu.Lock()
 	file.removed = true
+	held := file.held
+	file.held = 0
+	reserved := file.reserved
+	file.mu.Unlock()
+	file.io.Lock()
 	if file.handle != nil {
 		_ = file.handle.Close()
 		file.handle = nil
 	}
-	held := file.held
-	file.held = 0
 	removeErr := error(nil)
 	if file.created {
 		removeErr = stager.removeFile(file.path)
 	}
-	file.mu.Unlock()
 	// A file that could not be removed is still on disk and keeps counting
 	// against MaxBytes (its size, or the reservation when that cannot be
 	// read). Nothing retries the removal: the bytes stay counted until the
 	// next start recounts the directory and the import handles the file.
-	released := file.reserved
+	released := reserved
 	if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 		released = 0
-		if info, err := os.Lstat(file.path); err == nil && info.Size() < file.reserved {
-			released = file.reserved - info.Size()
+		if info, err := os.Lstat(file.path); err == nil && info.Size() < reserved {
+			released = reserved - info.Size()
 		}
 	}
+	file.io.Unlock()
+	stager.mu.Lock()
 	stager.used -= released
 	stager.noSpace.Store(false)
 	budget := stager.currentBudget()
@@ -490,7 +517,8 @@ func (stager *Stager) Discard(auditID string) {
 // next start imports the file. Queued records are still
 // written, and records whose write failed keep their ciphertext in memory, so
 // every staged chunk stays readable until Discard. The file keeps counting
-// against MaxBytes. It is idempotent.
+// against MaxBytes. It is idempotent. Like Discard, it waits only for the
+// writer's I/O on this audit's file.
 func (stager *Stager) Keep(auditID string) {
 	stager.mu.Lock()
 	file := stager.files[auditID]
@@ -500,11 +528,16 @@ func (stager *Stager) Keep(auditID string) {
 	}
 	file.mu.Lock()
 	file.detached = true
-	if file.pending == 0 && file.handle != nil {
+	file.mu.Unlock()
+	file.io.Lock()
+	defer file.io.Unlock()
+	file.mu.Lock()
+	idle := file.pending == 0
+	file.mu.Unlock()
+	if idle && file.handle != nil {
 		_ = file.handle.Close()
 		file.handle = nil
 	}
-	file.mu.Unlock()
 }
 
 // Flush waits until every record staged before the call is written and
@@ -537,14 +570,18 @@ func (stager *Stager) Close() error {
 		<-stager.done
 	}
 	stager.mu.Lock()
-	defer stager.mu.Unlock()
+	files := make([]*stagedFile, 0, len(stager.files))
 	for _, file := range stager.files {
-		file.mu.Lock()
+		files = append(files, file)
+	}
+	stager.mu.Unlock()
+	for _, file := range files {
+		file.io.Lock()
 		if file.handle != nil {
 			_ = file.handle.Close()
 			file.handle = nil
 		}
-		file.mu.Unlock()
+		file.io.Unlock()
 	}
 	return nil
 }
@@ -652,15 +689,23 @@ func (stager *Stager) writeBatch(batch []*record) {
 	}
 }
 
+// writeRecord writes one record under the file's io lock; mu is taken only
+// to read the file's state before and to publish the write after, so Stage
+// and the readers of queued records never wait for the disk.
 func (stager *Stager) writeRecord(entry *record) (wrote, created bool) {
 	file := entry.file
+	file.io.Lock()
+	defer file.io.Unlock()
 	file.mu.Lock()
-	defer file.mu.Unlock()
 	if file.removed {
+		file.mu.Unlock()
 		return false, false
 	}
 	file.pending--
-	if file.failure != nil {
+	failed := file.failure != nil
+	data := entry.data
+	file.mu.Unlock()
+	if failed {
 		return false, false
 	}
 	if file.handle == nil {
@@ -699,24 +744,35 @@ func (stager *Stager) writeRecord(entry *record) (wrote, created bool) {
 		stager.fail(file, err)
 		return false, created
 	}
-	if err := writeAll(file.handle, entry.data); err != nil {
+	if err := writeAll(file.handle, data); err != nil {
 		stager.fail(file, err)
 		return false, created
 	}
 	stager.countBytes(entry.length)
 	stager.records.Add(1)
 	processTotals.records.Add(1)
-	size := int64(len(entry.data))
+	size := int64(len(data))
+	file.mu.Lock()
+	if file.removed {
+		// Discarded during the write: Discard already released what the
+		// file held, this record included.
+		file.mu.Unlock()
+		return false, created
+	}
 	entry.data = nil
 	file.held -= size
+	file.mu.Unlock()
 	stager.release(size)
 	return true, created
 }
 
 func (stager *Stager) syncFile(file *stagedFile) {
+	file.io.Lock()
+	defer file.io.Unlock()
 	file.mu.Lock()
-	defer file.mu.Unlock()
-	if file.removed || file.handle == nil {
+	removed := file.removed
+	file.mu.Unlock()
+	if removed || file.handle == nil {
 		return
 	}
 	err := stager.fault("sync", file.auditID)
@@ -729,27 +785,36 @@ func (stager *Stager) syncFile(file *stagedFile) {
 		stager.fail(file, err)
 		return
 	}
-	if file.detached && file.pending == 0 {
+	// Keep sets detached before it waits for io, so a Keep that came during
+	// the sync either is seen here or closes the handle itself afterwards.
+	file.mu.Lock()
+	idle := file.detached && file.pending == 0
+	file.mu.Unlock()
+	if idle {
 		_ = file.handle.Close()
 		file.handle = nil
 	}
 }
 
-// fail records a write failure on a file, under its lock. The records it did
-// not write keep their ciphertext in memory, so what was staged is still
-// readable; the next chunk for this audit is refused.
+// fail records a write failure on a file; the caller holds its io lock. The
+// records it did not write keep their ciphertext in memory, so what was
+// staged is still readable; the next chunk for this audit is refused.
 func (stager *Stager) fail(file *stagedFile, err error) {
+	var failure error
 	if noSpace(err) {
-		file.failure = fmt.Errorf("%w: no space left on the staging file system", ErrFull)
+		failure = fmt.Errorf("%w: no space left on the staging file system", ErrFull)
 		stager.noSpace.Store(true)
 	} else {
-		file.failure = fmt.Errorf("%w: %v", ErrWriteFailed, err)
+		failure = fmt.Errorf("%w: %v", ErrWriteFailed, err)
 	}
+	file.mu.Lock()
+	file.failure = failure
+	file.mu.Unlock()
 	if file.handle != nil {
 		_ = file.handle.Close()
 		file.handle = nil
 	}
-	stager.logger.Warn("audit staging write failed", "audit_id", file.auditID, "error_code", stagingErrorCode(file.failure))
+	stager.logger.Warn("audit staging write failed", "audit_id", file.auditID, "error_code", stagingErrorCode(failure))
 }
 
 // stagingErrorCode names a file failure with the stage error code it leads

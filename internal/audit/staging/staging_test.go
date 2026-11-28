@@ -739,6 +739,178 @@ func TestFileErrorsAreLoggedWithoutErrorText(t *testing.T) {
 	}
 }
 
+// A writer stuck inside a write or a sync never holds up staging: Stage for
+// the stuck audit and for another one returns at once, the stuck audit's
+// queued chunk is read from memory, another audit's file is kept or removed,
+// and once the write queue is full Stage refuses with ErrFull instead of
+// waiting. Released, the writer finishes what was queued.
+func TestStuckWriterDoesNotBlockStaging(t *testing.T) {
+	for _, operation := range []string{"write", "sync"} {
+		t.Run(operation, func(t *testing.T) {
+			cipher := testCipher(t)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once atomic.Bool
+			stager := openStager(t, stagingDir(t), Options{QueueLimit: 3, BatchDelay: time.Millisecond,
+				Fault: func(op, auditID string) error {
+					if op == operation && auditID == "apx_slow" && once.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+					return nil
+				}})
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			plaintext := bytes.Repeat([]byte("stuck "), 500)
+			first, err := stager.Stage(sealChunk(t, cipher, "apx_slow", storage.StageRequestReceived, 0, 0, plaintext))
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the writer never reached the fault")
+			}
+			wait := func(what string, call func() error) {
+				t.Helper()
+				done := make(chan error, 1)
+				go func() { done <- call() }()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s waited for the stuck %s", what, operation)
+				}
+			}
+			stageChunk := func(id string, seq int64) func() error {
+				return func() error {
+					_, err := stager.Stage(sealChunk(t, cipher, id, storage.StageRequestReceived, seq, seq*int64(len(plaintext)), plaintext))
+					return err
+				}
+			}
+			// The stuck audit's next chunk is staged first, so that another
+			// audit's Stage runs while it is in flight.
+			var queued *Ref
+			sameAudit := make(chan error, 1)
+			go func() {
+				var err error
+				queued, err = stager.Stage(sealChunk(t, cipher, "apx_slow", storage.StageRequestReceived, 1, int64(len(plaintext)), plaintext))
+				sameAudit <- err
+			}()
+			time.Sleep(50 * time.Millisecond)
+			wait("Stage for another audit", stageChunk("apx_other", 0))
+			wait("Stage for the stuck audit", func() error { return <-sameAudit })
+			wait("Stage for a third audit", stageChunk("apx_gone", 0))
+			wait("Keep of another audit", func() error { stager.Keep("apx_other"); return nil })
+			wait("Discard of another audit", func() error { stager.Discard("apx_gone"); return nil })
+			wait("Stage past the queue limit", func() error {
+				if err := stageChunk("apx_full", 0)(); !errors.Is(err, ErrFull) {
+					return fmt.Errorf("got %v, want ErrFull", err)
+				}
+				return nil
+			})
+			wait("reading the queued chunk", func() error {
+				if got, err := queued.Plaintext(); err != nil || !bytes.Equal(got, plaintext) {
+					return fmt.Errorf("queued chunk while the writer is stuck: %v", err)
+				}
+				return nil
+			})
+			wait("reading the chunk in the writer", func() error {
+				if got, err := first.Plaintext(); err != nil || !bytes.Equal(got, plaintext) {
+					return fmt.Errorf("chunk in the writer: %v", err)
+				}
+				return nil
+			})
+			close(release)
+			released = true
+			stager.Flush()
+			if got, err := queued.Plaintext(); err != nil || !bytes.Equal(got, plaintext) {
+				t.Fatalf("written chunk: %v", err)
+			}
+			scan, err := ScanFile(cipher, "apx_slow", filepath.Join(stager.Dir(), "apx_slow"+Suffix))
+			if err != nil || len(scan.Records) != 2 {
+				t.Fatalf("stuck audit's file after the release: %+v %v", scan, err)
+			}
+			if _, err := os.Stat(filepath.Join(stager.Dir(), "apx_gone"+Suffix)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("discarded file: %v", err)
+			}
+		})
+	}
+}
+
+// Discard of the audit whose file the writer is stuck in waits for that I/O
+// alone, and the write it waited for does not release the budget a second
+// time: afterwards the budget and the directory count nothing.
+func TestDiscardDuringStuckWrite(t *testing.T) {
+	for _, operation := range []string{"write", "sync"} {
+		t.Run(operation, func(t *testing.T) {
+			cipher := testCipher(t)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once atomic.Bool
+			budget := &countingBudget{}
+			stager := openStager(t, stagingDir(t), Options{BatchDelay: time.Millisecond,
+				Fault: func(op, auditID string) error {
+					if op == operation && once.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+					return nil
+				}})
+			stager.SetBudget(budget)
+			plaintext := bytes.Repeat([]byte("discarded "), 500)
+			for seq := range int64(2) {
+				if _, err := stager.Stage(sealChunk(t, cipher, "apx_slow", storage.StageRequestReceived, seq, seq*int64(len(plaintext)), plaintext)); err != nil {
+					t.Fatal(err)
+				}
+				if seq == 0 {
+					<-entered
+				}
+			}
+			discarded := make(chan struct{})
+			go func() {
+				stager.Discard("apx_slow")
+				close(discarded)
+			}()
+			time.Sleep(50 * time.Millisecond)
+			staged := make(chan error, 1)
+			go func() {
+				_, err := stager.Stage(sealChunk(t, cipher, "apx_other", storage.StageRequestReceived, 0, 0, plaintext))
+				staged <- err
+			}()
+			select {
+			case err := <-staged:
+				if err != nil {
+					close(release)
+					t.Fatalf("Stage beside a Discard that waits: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(release)
+				t.Fatal("Stage waited for a Discard that waits for the stuck writer")
+			}
+			close(release)
+			<-discarded
+			stager.Discard("apx_other")
+			stager.Flush()
+			if used := budget.used.Load(); used != 0 {
+				t.Fatalf("budget holds %d bytes", used)
+			}
+			if used := stager.Stats().UsedBytes; used != 0 {
+				t.Fatalf("used %d after both discards", used)
+			}
+			if _, err := os.Stat(filepath.Join(stager.Dir(), "apx_slow"+Suffix)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("discarded file: %v", err)
+			}
+		})
+	}
+}
+
 // The writer's log names a full disk with the stage error code (F.6).
 func TestWriteFailureLogUsesTheStageCode(t *testing.T) {
 	cipher := testCipher(t)
