@@ -560,6 +560,41 @@ func TestRemovalGates(t *testing.T) {
 	})
 }
 
+// The run stops between gap bundles at its deadline: the gaps not yet in a
+// bundle wait for the next run, the result says the deadline was reached,
+// and the removal phase removes nothing, as after a deadline between passes.
+// The next run exports the rest and removes every exported gap.
+func TestGapExportStopsAtTheDeadline(t *testing.T) {
+	h := newRemovalHarness(t)
+	total := gapBundleLimit + 1
+	for index := 1; index <= total; index++ {
+		h.store.gaps = append(h.store.gaps, archive.Gap{ID: int64(index), StartedAtNS: baseTimeNS + int64(index), EndedAtNS: baseTimeNS + int64(index) + 10,
+			Reason: "queue_full", RequestCount: 1, CreatedAtNS: baseTimeNS + int64(index) + 11})
+	}
+	h.options.Step = func(step string) error {
+		if step == StepBeforeSeal {
+			// The first gap bundle takes the run past its deadline.
+			h.clock.advance(2 * time.Hour)
+		}
+		return nil
+	}
+	first := h.mustRun()
+	if !first.DeadlineReached || first.ExportedGaps != int64(gapBundleLimit) {
+		t.Fatalf("first run exported %d gaps, deadline reached %v", first.ExportedGaps, first.DeadlineReached)
+	}
+	if first.Removal.RemovedGaps != 0 || first.Removal.Batches != 0 || len(h.store.gaps) != total {
+		t.Fatalf("removal after the deadline %+v, %d gaps left", first.Removal, len(h.store.gaps))
+	}
+	if !strings.Contains(h.logs.String(), `"deadline_reached":true`) {
+		t.Fatalf("logs lack deadline_reached: %s", h.logs.String())
+	}
+	h.options.Step = nil
+	next := h.mustRun()
+	if next.DeadlineReached || next.ExportedGaps != 1 || next.Removal.RemovedGaps != int64(total) || len(h.store.gaps) != 0 {
+		t.Fatalf("next run exported %d gaps, removed %d, %d left", next.ExportedGaps, next.Removal.RemovedGaps, len(h.store.gaps))
+	}
+}
+
 // A deferred audit is looked at again by id, outside the cutoff-bounded
 // page. When retention_days was raised while it was deferred, it is not
 // exported (and so not removed) until it is due under the current cutoff;

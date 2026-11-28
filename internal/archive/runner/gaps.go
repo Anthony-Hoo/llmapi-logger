@@ -6,6 +6,7 @@ import "llmapi-logger/internal/archive/bundle"
 // no segment yet (C.6, H.2) into gap bundles of at most gapBundleLimit gaps,
 // each registered, published, re-read and sealed like a segment. Nothing is
 // deleted: removing exported gaps from the hot store is the removal phase.
+// It stops between bundles at the run's deadline.
 func (current *run) gaps() error {
 	options := current.options()
 	snapshot, err := options.Store.OpenSnapshot(current.ctx)
@@ -17,6 +18,12 @@ func (current *run) gaps() error {
 	for {
 		if err := current.ctx.Err(); err != nil {
 			return err
+		}
+		// Between bundles, as between passes: at the deadline the gaps not
+		// yet in a bundle wait for the next run.
+		if !current.now().Before(current.deadline) {
+			current.result.DeadlineReached = true
+			return nil
 		}
 		gaps, err := snapshot.DueGaps(current.cutoffNS, after, gapBundleLimit)
 		if err != nil {
