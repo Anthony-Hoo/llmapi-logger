@@ -844,6 +844,71 @@ func TestStuckWriterDoesNotBlockStaging(t *testing.T) {
 	}
 }
 
+// Keep after a file's last record was written but before the batch synced it
+// leaves the handle to the writer's sync pass: the kept file is synced once
+// and then closed.
+func TestKeepBeforeTheBatchSyncStillSyncs(t *testing.T) {
+	cipher := testCipher(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once atomic.Bool
+	var syncs atomic.Int64
+	stager := openStager(t, stagingDir(t), Options{BatchDelay: 50 * time.Millisecond,
+		Fault: func(op, auditID string) error {
+			if op == "sync" && auditID == "apx_kept" {
+				syncs.Add(1)
+			}
+			if op == "write" && auditID == "apx_later" && once.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+			return nil
+		}})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	// One batch: the kept audit's record first, then the one that stalls.
+	for _, id := range []string{"apx_kept", "apx_later"} {
+		if _, err := stager.Stage(sealChunk(t, cipher, id, storage.StageRequestReceived, 0, 0, []byte("kept "+id))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer never reached the second record")
+	}
+	stager.Keep("apx_kept")
+	close(release)
+	released = true
+	stager.Flush()
+	if got := syncs.Load(); got != 1 {
+		t.Fatalf("kept file synced %d times, want once", got)
+	}
+	stager.mu.Lock()
+	file := stager.files["apx_kept"]
+	stager.mu.Unlock()
+	file.io.Lock()
+	open := file.handle != nil
+	file.io.Unlock()
+	if open {
+		t.Fatal("kept file still open after its sync")
+	}
+	if err := stager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if syncs.Load() != 1 {
+		t.Fatalf("Close synced the kept file again: %d", syncs.Load())
+	}
+	scan, err := ScanFile(cipher, "apx_kept", filepath.Join(stager.Dir(), "apx_kept"+Suffix))
+	if err != nil || len(scan.Records) != 1 {
+		t.Fatalf("kept file: %+v %v", scan, err)
+	}
+}
+
 // Discard of the audit whose file the writer is stuck in waits for that I/O
 // alone, and the write it waited for does not release the budget a second
 // time: afterwards the budget and the directory count nothing.

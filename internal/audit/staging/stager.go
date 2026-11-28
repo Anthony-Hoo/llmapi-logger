@@ -129,6 +129,9 @@ type stagedFile struct {
 	handle *os.File
 	// created: the file exists on disk (it may have failed afterwards).
 	created bool
+	// unsynced: records were written through handle since its last sync; the
+	// writer's sync pass of the same batch syncs and, once detached, closes it.
+	unsynced bool
 
 	mu sync.Mutex
 	// size is the end of the last accepted record; reserved is what the file
@@ -534,7 +537,9 @@ func (stager *Stager) Keep(auditID string) {
 	file.mu.Lock()
 	idle := file.pending == 0
 	file.mu.Unlock()
-	if idle && file.handle != nil {
+	// A handle with unsynced writes belongs to the writer's sync pass of the
+	// batch that wrote them, which syncs it and then closes it (detached).
+	if idle && file.handle != nil && !file.unsynced {
 		_ = file.handle.Close()
 		file.handle = nil
 	}
@@ -748,6 +753,7 @@ func (stager *Stager) writeRecord(entry *record) (wrote, created bool) {
 		stager.fail(file, err)
 		return false, created
 	}
+	file.unsynced = true
 	stager.countBytes(entry.length)
 	stager.records.Add(1)
 	processTotals.records.Add(1)
@@ -785,6 +791,7 @@ func (stager *Stager) syncFile(file *stagedFile) {
 		stager.fail(file, err)
 		return
 	}
+	file.unsynced = false
 	// Keep sets detached before it waits for io, so a Keep that came during
 	// the sync either is seen here or closes the handle itself afterwards.
 	file.mu.Lock()
