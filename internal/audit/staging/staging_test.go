@@ -909,6 +909,94 @@ func TestKeepBeforeTheBatchSyncStillSyncs(t *testing.T) {
 	}
 }
 
+// While the writer is stuck on one audit, other audits that are discarded
+// before their records were written give back their budget and their
+// ciphertext together: the queued records keep no data, the writer writes
+// nothing for them once released, and the directory ends empty.
+func TestDiscardDropsQueuedCiphertext(t *testing.T) {
+	cipher := testCipher(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once atomic.Bool
+	budget := &countingBudget{}
+	stager := openStager(t, stagingDir(t), Options{BatchDelay: time.Millisecond,
+		Fault: func(op, auditID string) error {
+			if op == "write" && auditID == "apx_stuck" && once.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+			return nil
+		}})
+	stager.SetBudget(budget)
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	plaintext := bytes.Repeat([]byte("queued "), 500)
+	stuck, err := stager.Stage(sealChunk(t, cipher, "apx_stuck", storage.StageRequestReceived, 0, 0, plaintext))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	stuckBytes := budget.used.Load()
+	var refs []*Ref
+	ids := []string{"apx_done_1", "apx_done_2", "apx_done_3"}
+	for _, id := range ids {
+		for seq := range int64(2) {
+			ref, err := stager.Stage(sealChunk(t, cipher, id, storage.StageRequestReceived, seq, seq*int64(len(plaintext)), plaintext))
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, ref)
+		}
+	}
+	for _, id := range ids {
+		stager.Discard(id)
+	}
+	if used := budget.used.Load(); used != stuckBytes {
+		t.Fatalf("budget %d after the discards, want the stuck audit's %d", used, stuckBytes)
+	}
+	stager.mu.Lock()
+	queued := len(stager.queue)
+	for _, entry := range stager.queue {
+		entry.file.mu.Lock()
+		held := entry.data != nil
+		entry.file.mu.Unlock()
+		if held {
+			stager.mu.Unlock()
+			t.Fatalf("a discarded record of %s still holds its ciphertext", entry.file.auditID)
+		}
+	}
+	stager.mu.Unlock()
+	if queued != len(refs) {
+		t.Fatalf("%d records queued, want %d", queued, len(refs))
+	}
+	for _, ref := range refs {
+		if _, err := ref.Chunk(); !errors.Is(err, ErrRemoved) {
+			t.Fatalf("read of a discarded record: %v", err)
+		}
+	}
+	close(release)
+	released = true
+	stager.Flush()
+	if records := stager.Stats().Records; records != 1 {
+		t.Fatalf("%d records written, want only the stuck audit's", records)
+	}
+	if got, err := stuck.Plaintext(); err != nil || !bytes.Equal(got, plaintext) {
+		t.Fatalf("stuck audit's chunk: %v", err)
+	}
+	stager.Discard("apx_stuck")
+	if used := budget.used.Load(); used != 0 {
+		t.Fatalf("budget holds %d bytes", used)
+	}
+	entries, err := os.ReadDir(stager.Dir())
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("directory after the discards: %v %v", entries, err)
+	}
+}
+
 // Discard of the audit whose file the writer is stuck in waits for that I/O
 // alone, and the write it waited for does not release the budget a second
 // time: afterwards the budget and the directory count nothing.

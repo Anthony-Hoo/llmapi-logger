@@ -140,10 +140,13 @@ type stagedFile struct {
 	reserved int64
 	// held is the ciphertext of this file's records still in memory: queued,
 	// or kept because their write failed.
-	held    int64
-	pending int
-	failure error
-	removed bool
+	held int64
+	// inMemory are the records that may still hold their ciphertext, in
+	// staging order, so that Discard can drop it with the budget it returns.
+	inMemory []*record
+	pending  int
+	failure  error
+	removed  bool
 	// detached: the session is done with the file but keeps it on disk.
 	detached bool
 }
@@ -438,6 +441,7 @@ func (stager *Stager) Stage(chunk storage.BodyChunk) (*Ref, error) {
 	file.size += length
 	file.pending++
 	file.held += int64(len(chunk.DataEnc))
+	file.inMemory = append(file.inMemory, entry)
 	file.mu.Unlock()
 	stager.queue = append(stager.queue, entry)
 	if budget := stager.currentBudget(); budget != nil {
@@ -476,6 +480,13 @@ func (stager *Stager) Discard(auditID string) {
 	file.removed = true
 	held := file.held
 	file.held = 0
+	// The budget goes back below, so the ciphertext goes now: a record still
+	// queued stays an empty entry that the writer skips (it sees removed),
+	// and a Ref read of it returns ErrRemoved, checked under this lock.
+	for _, entry := range file.inMemory {
+		entry.data = nil
+	}
+	file.inMemory = nil
 	reserved := file.reserved
 	file.mu.Unlock()
 	file.io.Lock()
@@ -767,6 +778,10 @@ func (stager *Stager) writeRecord(entry *record) (wrote, created bool) {
 	}
 	entry.data = nil
 	file.held -= size
+	for len(file.inMemory) > 0 && file.inMemory[0].data == nil {
+		file.inMemory[0] = nil
+		file.inMemory = file.inMemory[1:]
+	}
 	file.mu.Unlock()
 	stager.release(size)
 	return true, created
