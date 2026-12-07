@@ -5,6 +5,7 @@ import (
 
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // AuditScope restricts every read to the audits produced by one NewAPI user API
@@ -54,6 +55,24 @@ func (scope *AuditScope) Allows(row AuditScopeRow) bool {
 	return owned && visibleToDeveloper(row.ForwardStatus, row.BlockCode)
 }
 
+// DeveloperVisibleBlockCodes lists the locally rejected requests a developer
+// session may still read. It is the only copy of this list: the Go check below
+// and the SQL scope conditions of every backend read it.
+//
+// The rule is deliberately an allow list rather than "hide 401 responses":
+// blocked_by and block_code describe the protection policy itself, so every
+// interceptor rejection is hidden by default and a new interceptor stays hidden
+// until someone explicitly decides its block code is safe to expose. Inverting
+// this into a deny list would silently leak the next policy interceptor that
+// blocks with a status other than 401.
+//
+// body_too_large is listed because a request-size limit is a property of the
+// caller's own request rather than of the site's protection rules, and seeing it
+// is what lets a developer fix their agent.
+//
+// Callers must not modify it.
+var DeveloperVisibleBlockCodes = []string{"body_too_large"}
+
 func visibleToDeveloper(status string, code *string) bool {
-	return status != ForwardRejected || (code != nil && *code == "body_too_large")
+	return status != ForwardRejected || (code != nil && slices.Contains(DeveloperVisibleBlockCodes, *code))
 }
