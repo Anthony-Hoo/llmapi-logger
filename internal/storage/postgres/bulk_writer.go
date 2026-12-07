@@ -2011,7 +2011,17 @@ ORDER BY t.created_at_ns DESC, t.turn_id DESC LIMIT 1`, protocol, responseID).Sc
 	if err != nil {
 		return nil, err
 	}
-	return hydrateTurnEntryPgx(ctx, tx, turnID, convID, protocol, keyHash, responseID, createdAt)
+	entries, err := hydrateTurnEntriesBatchPgx(ctx, tx, protocol, []rawTurnCandidate{{
+		turnID:    turnID,
+		convID:    convID,
+		respID:    responseID,
+		createdAt: createdAt,
+		keyHash:   keyHash,
+	}})
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	return entries[0], nil
 }
 
 func loadLatestConvKeyCandidatesPgx(ctx context.Context, tx pgx.Tx, protocol string, keyHash []byte) ([]*turnParentEntry, error) {
@@ -2054,19 +2064,20 @@ ORDER BY t.created_at_ns DESC, t.turn_id DESC
 LIMIT $3`, protocol, protocol, beforeNS, parentCandidateLimit)
 }
 
+type rawTurnCandidate struct {
+	turnID, convID, respID string
+	createdAt              int64
+	keyHash                []byte
+}
+
 func loadCandidateListPgx(ctx context.Context, tx pgx.Tx, query, protocol string, args ...any) ([]*turnParentEntry, error) {
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	type rawCand struct {
-		turnID, convID, respID string
-		createdAt              int64
-		keyHash                []byte
-	}
-	var raw []rawCand
+	var raw []rawTurnCandidate
 	for rows.Next() {
-		var item rawCand
+		var item rawTurnCandidate
 		if err := rows.Scan(&item.turnID, &item.convID, &item.createdAt, &item.keyHash, &item.respID); err != nil {
 			rows.Close()
 			return nil, err
@@ -2077,22 +2088,26 @@ func loadCandidateListPgx(ctx context.Context, tx pgx.Tx, query, protocol string
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]*turnParentEntry, 0, len(raw))
-	for _, r := range raw {
-		entry, err := hydrateTurnEntryPgx(ctx, tx, r.turnID, r.convID, protocol, r.keyHash, r.respID, r.createdAt)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, entry)
-	}
-	return out, nil
+	return hydrateTurnEntriesBatchPgx(ctx, tx, protocol, raw)
 }
 
-// hydrateTurnEntryPgx loads a turn's full RequestRefs, ResponseRefs, chain
-// depth/rows, and child stats on a cold cache miss (supports both v3 refs_bin
-// and legacy turn_context_ops/turn_response_items!).
-func hydrateTurnEntryPgx(ctx context.Context, tx pgx.Tx, turnID, convID, protocol string, keyHash []byte, responseID string, createdAt int64) (*turnParentEntry, error) {
-	type chainNode struct {
+// hydrateTurnEntriesBatchPgx hydrates up to parentCandidateLimit seed turns in
+// 2 SQL queries (1 recursive CTE for all distinct ancestors + 1 batched child
+// stats query, plus at most 2 batched legacy queries ONLY if any ancestor has
+// refs_bin IS NULL) and reconstructs RequestRefs/ResponseRefs once per distinct
+// ancestor via a shared memo.
+func hydrateTurnEntriesBatchPgx(ctx context.Context, tx pgx.Tx, protocol string, seeds []rawTurnCandidate) ([]*turnParentEntry, error) {
+	if len(seeds) == 0 {
+		return nil, nil
+	}
+	seedIDs := make([]string, len(seeds))
+	seedSet := make(map[string]struct{}, len(seeds))
+	for i, s := range seeds {
+		seedIDs[i] = s.turnID
+		seedSet[s.turnID] = struct{}{}
+	}
+
+	type ancNode struct {
 		turnID     string
 		parentID   *string
 		parentBase string
@@ -2100,100 +2115,80 @@ func hydrateTurnEntryPgx(ctx context.Context, tx pgx.Tx, turnID, convID, protoco
 		reqSeqHash []byte
 		refsBin    []byte
 	}
-	var chain []chainNode
-	cur := turnID
-	visited := make(map[string]bool, 8)
-	for cur != "" {
-		if visited[cur] {
-			return nil, localWriteError("postgres writer: cycle in turn parent chain")
-		}
-		visited[cur] = true
-		if len(chain) >= maxAncestorHeaders {
-			return nil, localWriteError("postgres writer: ancestor header limit exceeded")
-		}
-		var node chainNode
-		node.turnID = cur
-		err := tx.QueryRow(ctx, `
-SELECT parent_turn_id, parent_base, request_item_count, request_sequence_hash, refs_bin
-FROM turns WHERE turn_id = $1`, cur).Scan(&node.parentID, &node.parentBase, &node.reqCount, &node.reqSeqHash, &node.refsBin)
-		if err != nil {
-			return nil, err
-		}
-		chain = append(chain, node)
-		if node.parentID == nil {
-			break
-		}
-		cur = *node.parentID
-	}
 
-	// Walk root -> leaf reconstructing refs.
-	slices.Reverse(chain)
-	var reqRefs []auditmodel.ObjectRef
-	var respRefs []auditmodel.ObjectRef
-	totalRows := 0
-	for i, node := range chain {
-		var ops []auditmodel.ContextOp
-		var nodeResp []auditmodel.ObjectRef
-		if len(node.refsBin) > 0 {
-			var err error
-			ops, nodeResp, err = auditmodel.DecodeTurnRefsWithLimit(node.refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			var err error
-			ops, err = loadLegacyContextOpsPgx(ctx, tx, node.turnID)
-			if err != nil {
-				return nil, err
-			}
-			// Load response refs if needed by next child's post_turn or if this is the leaf.
-			if i == len(chain)-1 || (i+1 < len(chain) && chain[i+1].parentBase == "post_turn") {
-				nodeResp, err = loadLegacyResponseRefsPgx(ctx, tx, node.turnID)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		var base []auditmodel.ObjectRef
-		if i > 0 {
-			switch node.parentBase {
-			case "request":
-				base = reqRefs
-			case "post_turn":
-				base = append(cloneObjectRefs(reqRefs), respRefs...)
-				totalRows += len(respRefs)
-			}
-		}
-		totalRows += len(ops)
-		var err error
-		reqRefs, err = auditmodel.ApplyDelta(base, ops)
-		if err != nil {
-			return nil, err
-		}
-		respRefs = nodeResp
-	}
-
-	// Load child count & sibling hashes for turnID.
-	cRows, err := tx.Query(ctx, `SELECT request_sequence_hash FROM turns WHERE parent_turn_id = $1`, turnID)
+	// 1. Single recursive CTE fetching all distinct ancestors across all seeds.
+	//    UNION deduplicates by primary key (turn_id) at each step so shared
+	//    prefixes on deep chains are visited once and cycles terminate cleanly.
+	aRows, err := tx.Query(ctx, `
+WITH RECURSIVE anc AS (
+    SELECT t.turn_id, t.parent_turn_id, t.parent_base, t.request_item_count, t.request_sequence_hash, t.refs_bin
+    FROM turns AS t
+    WHERE t.turn_id = ANY($1::text[])
+    UNION
+    SELECT p.turn_id, p.parent_turn_id, p.parent_base, p.request_item_count, p.request_sequence_hash, p.refs_bin
+    FROM turns AS p
+    JOIN anc AS a ON p.turn_id = a.parent_turn_id
+)
+SELECT turn_id, parent_turn_id, parent_base, request_item_count, request_sequence_hash, refs_bin
+FROM anc`, seedIDs)
 	if err != nil {
 		return nil, err
 	}
-	childCount := 0
-	var childSeqs map[[32]byte]struct{}
+	nodes := make(map[string]ancNode, len(seeds)*2)
+	var legacyOpIDs []string
+	legacyPostTurnParents := make(map[string]struct{})
+	for aRows.Next() {
+		var n ancNode
+		if err := aRows.Scan(&n.turnID, &n.parentID, &n.parentBase, &n.reqCount, &n.reqSeqHash, &n.refsBin); err != nil {
+			aRows.Close()
+			return nil, err
+		}
+		nodes[n.turnID] = n
+		if len(n.refsBin) == 0 {
+			legacyOpIDs = append(legacyOpIDs, n.turnID)
+		}
+		if n.parentID != nil && n.parentBase == "post_turn" {
+			legacyPostTurnParents[*n.parentID] = struct{}{}
+		}
+	}
+	aRows.Close()
+	if err := aRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 2. Single batched query for child counts & sibling request_sequence_hashes of all seeds.
+	type childStats struct {
+		count int
+		seqs  map[[32]byte]struct{}
+	}
+	childrenByParent := make(map[string]*childStats, len(seeds))
+	cRows, err := tx.Query(ctx, `
+SELECT parent_turn_id, request_sequence_hash
+FROM turns
+WHERE parent_turn_id = ANY($1::text[])`, seedIDs)
+	if err != nil {
+		return nil, err
+	}
 	for cRows.Next() {
+		var parentID string
 		var h []byte
-		if err := cRows.Scan(&h); err != nil {
+		if err := cRows.Scan(&parentID, &h); err != nil {
 			cRows.Close()
 			return nil, err
 		}
-		childCount++
+		cs := childrenByParent[parentID]
+		if cs == nil {
+			cs = &childStats{}
+			childrenByParent[parentID] = cs
+		}
+		cs.count++
 		if len(h) == 32 {
-			if childSeqs == nil {
-				childSeqs = make(map[[32]byte]struct{}, 4)
+			if cs.seqs == nil {
+				cs.seqs = make(map[[32]byte]struct{}, 4)
 			}
 			var k [32]byte
 			copy(k[:], h)
-			childSeqs[k] = struct{}{}
+			cs.seqs[k] = struct{}{}
 		}
 	}
 	cRows.Close()
@@ -2201,43 +2196,165 @@ FROM turns WHERE turn_id = $1`, cur).Scan(&node.parentID, &node.parentBase, &nod
 		return nil, err
 	}
 
-	entry := &turnParentEntry{
-		TurnID:         turnID,
-		ConversationID: convID,
-		Protocol:       protocol,
-		ResponseID:     responseID,
-		CreatedAtNS:    createdAt,
-		RequestRefs:    reqRefs,
-		ResponseRefs:   respRefs,
-		ChainDepth:     len(chain),
-		ChainRows:      totalRows,
-		ChildCount:     childCount,
-		ChildSeqHashes: childSeqs,
+	// 3. Optional batched legacy v1/v2 loaders (0 queries on pure v3 databases).
+	var legacyOps map[string][]auditmodel.ContextOp
+	var legacyResp map[string][]auditmodel.ObjectRef
+	if len(legacyOpIDs) > 0 {
+		var err error
+		legacyOps, err = loadLegacyContextOpsBatchPgx(ctx, tx, legacyOpIDs)
+		if err != nil {
+			return nil, err
+		}
+		var legacyRespIDs []string
+		for _, id := range legacyOpIDs {
+			_, isSeed := seedSet[id]
+			_, neededByChild := legacyPostTurnParents[id]
+			if isSeed || neededByChild {
+				legacyRespIDs = append(legacyRespIDs, id)
+			}
+		}
+		if len(legacyRespIDs) > 0 {
+			legacyResp, err = loadLegacyResponseRefsBatchPgx(ctx, tx, legacyRespIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
-	if len(chain) > 0 && len(chain[len(chain)-1].reqSeqHash) == 32 {
-		copy(entry.RequestSeqHash[:], chain[len(chain)-1].reqSeqHash)
+
+	// 4. Shared-memo iterative reconstruction: each distinct ancestor is decoded
+	//    and applied ONCE across all 32 candidates.
+	type memoState struct {
+		reqRefs    []auditmodel.ObjectRef
+		respRefs   []auditmodel.ObjectRef
+		chainDepth int
+		chainRows  int
 	}
-	if len(keyHash) == 32 {
-		entry.HasKeyHash = true
-		copy(entry.KeyHash[:], keyHash)
+	memo := make(map[string]memoState, len(nodes))
+	reconstruct := func(turnID string) (memoState, error) {
+		if st, ok := memo[turnID]; ok {
+			return st, nil
+		}
+		var suffix []ancNode
+		visited := make(map[string]struct{}, 8)
+		cur := turnID
+		baseDepth := 0
+		for cur != "" {
+			if st, ok := memo[cur]; ok {
+				baseDepth = st.chainDepth
+				break
+			}
+			if _, seen := visited[cur]; seen {
+				return memoState{}, localWriteError("postgres writer: cycle in turn parent chain")
+			}
+			visited[cur] = struct{}{}
+			if len(suffix) >= maxAncestorHeaders {
+				return memoState{}, localWriteError("postgres writer: ancestor header limit exceeded")
+			}
+			node, ok := nodes[cur]
+			if !ok {
+				return memoState{}, pgx.ErrNoRows
+			}
+			suffix = append(suffix, node)
+			if node.parentID == nil {
+				break
+			}
+			cur = *node.parentID
+		}
+		if baseDepth+len(suffix) > maxAncestorHeaders {
+			return memoState{}, localWriteError("postgres writer: ancestor header limit exceeded")
+		}
+		slices.Reverse(suffix)
+		for _, node := range suffix {
+			var ops []auditmodel.ContextOp
+			var nodeResp []auditmodel.ObjectRef
+			if len(node.refsBin) > 0 {
+				var err error
+				ops, nodeResp, err = auditmodel.DecodeTurnRefsWithLimit(node.refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+				if err != nil {
+					return memoState{}, err
+				}
+			} else {
+				ops = legacyOps[node.turnID]
+				nodeResp = legacyResp[node.turnID]
+			}
+			var base []auditmodel.ObjectRef
+			parentDepth := 0
+			parentRows := 0
+			if node.parentID != nil {
+				pm := memo[*node.parentID]
+				parentDepth = pm.chainDepth
+				parentRows = pm.chainRows
+				switch node.parentBase {
+				case "request":
+					base = pm.reqRefs
+				case "post_turn":
+					base = append(cloneObjectRefs(pm.reqRefs), pm.respRefs...)
+					parentRows += len(pm.respRefs)
+				}
+			}
+			reqRefs, err := auditmodel.ApplyDelta(base, ops)
+			if err != nil {
+				return memoState{}, err
+			}
+			memo[node.turnID] = memoState{
+				reqRefs:    reqRefs,
+				respRefs:   nodeResp,
+				chainDepth: parentDepth + 1,
+				chainRows:  parentRows + len(ops),
+			}
+		}
+		return memo[turnID], nil
 	}
-	return entry, nil
+
+	out := make([]*turnParentEntry, 0, len(seeds))
+	for _, r := range seeds {
+		st, err := reconstruct(r.turnID)
+		if err != nil {
+			return nil, err
+		}
+		entry := &turnParentEntry{
+			TurnID:         r.turnID,
+			ConversationID: r.convID,
+			Protocol:       protocol,
+			ResponseID:     r.respID,
+			CreatedAtNS:    r.createdAt,
+			RequestRefs:    st.reqRefs,
+			ResponseRefs:   st.respRefs,
+			ChainDepth:     st.chainDepth,
+			ChainRows:      st.chainRows,
+		}
+		if cs := childrenByParent[r.turnID]; cs != nil {
+			entry.ChildCount = cs.count
+			entry.ChildSeqHashes = cs.seqs
+		}
+		if node, ok := nodes[r.turnID]; ok && len(node.reqSeqHash) == 32 {
+			copy(entry.RequestSeqHash[:], node.reqSeqHash)
+		}
+		if len(r.keyHash) == 32 {
+			entry.HasKeyHash = true
+			copy(entry.KeyHash[:], r.keyHash)
+		}
+		out = append(out, entry)
+	}
+	return out, nil
 }
 
-func loadLegacyContextOpsPgx(ctx context.Context, tx pgx.Tx, turnID string) ([]auditmodel.ContextOp, error) {
+func loadLegacyContextOpsBatchPgx(ctx context.Context, tx pgx.Tx, turnIDs []string) (map[string][]auditmodel.ContextOp, error) {
 	rows, err := tx.Query(ctx, `
-SELECT operation, item_count, slot, object_hash, semantic_hash
-FROM turn_context_ops WHERE turn_id = $1 ORDER BY op_index`, turnID)
+SELECT turn_id, operation, item_count, slot, object_hash, semantic_hash
+FROM turn_context_ops
+WHERE turn_id = ANY($1::text[])
+ORDER BY turn_id, op_index`, turnIDs)
 	if err != nil {
 		return nil, err
 	}
-	var ops []auditmodel.ContextOp
+	out := make(map[string][]auditmodel.ContextOp, len(turnIDs))
 	for rows.Next() {
-		var op string
+		var turnID, op string
 		var count int
 		var slot *string
 		var objHash, semHash []byte
-		if err := rows.Scan(&op, &count, &slot, &objHash, &semHash); err != nil {
+		if err := rows.Scan(&turnID, &op, &count, &slot, &objHash, &semHash); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -2245,35 +2362,66 @@ FROM turn_context_ops WHERE turn_id = $1 ORDER BY op_index`, turnID)
 		if slot != nil {
 			item.Ref = &auditmodel.ObjectRef{Slot: *slot, ObjectHash: objHash, SemanticHash: semHash}
 		}
-		ops = append(ops, item)
+		out[turnID] = append(out[turnID], item)
 	}
 	rows.Close()
-	return ops, rows.Err()
+	return out, rows.Err()
 }
 
-func loadLegacyResponseRefsPgx(ctx context.Context, tx pgx.Tx, turnID string) ([]auditmodel.ObjectRef, error) {
+func loadLegacyResponseRefsBatchPgx(ctx context.Context, tx pgx.Tx, turnIDs []string) (map[string][]auditmodel.ObjectRef, error) {
 	rows, err := tx.Query(ctx, `
-SELECT slot, object_hash, semantic_hash
-FROM turn_response_items WHERE turn_id = $1 ORDER BY ordinal`, turnID)
+SELECT turn_id, slot, object_hash, semantic_hash
+FROM turn_response_items
+WHERE turn_id = ANY($1::text[])
+ORDER BY turn_id, ordinal`, turnIDs)
 	if err != nil {
 		return nil, err
 	}
-	var refs []auditmodel.ObjectRef
+	out := make(map[string][]auditmodel.ObjectRef, len(turnIDs))
 	for rows.Next() {
+		var turnID string
 		var ref auditmodel.ObjectRef
-		if err := rows.Scan(&ref.Slot, &ref.ObjectHash, &ref.SemanticHash); err != nil {
+		if err := rows.Scan(&turnID, &ref.Slot, &ref.ObjectHash, &ref.SemanticHash); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		refs = append(refs, ref)
+		out[turnID] = append(out[turnID], ref)
 	}
 	rows.Close()
-	return refs, rows.Err()
+	return out, rows.Err()
 }
 
 // ============================================================================
 // Decoupled Bulk Derived-Write Executors (Analysis, TokenLinks, ProjectIdentity)
 // ============================================================================
+
+func mergeAnalysisDetailObjects(prev, next []storage.AnalysisDetailObject) []storage.AnalysisDetailObject {
+	if len(prev) == 0 {
+		return next
+	}
+	if len(next) == 0 {
+		return prev
+	}
+	merged := make([]storage.AnalysisDetailObject, 0, len(prev)+len(next))
+	seen := make(map[string]struct{}, len(prev)+len(next))
+	for _, obj := range prev {
+		key := string(obj.Hash)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		merged = append(merged, obj)
+	}
+	for _, obj := range next {
+		key := string(obj.Hash)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		merged = append(merged, obj)
+	}
+	return merged
+}
 
 func queueBulkSaveAnalysisPgx(
 	ctx context.Context,
@@ -2288,12 +2436,29 @@ func queueBulkSaveAnalysisPgx(
 	if len(rows) == 0 {
 		return 0, nil, nil, nil
 	}
-	// Deduplicate by audit_id keeping last write in batch order (so UNNEST ON CONFLICT never hits duplicate keys in one statement).
+	// Validate every input row and collect all detail objects in topological
+	// batch order BEFORE deduplicating audit_analysis rows by audit_id, so
+	// earlier discarded rows' DetailObjects are preserved (and merged into the
+	// retained row) when a later row omitted nodes it assumed were persisted.
+	for _, r := range rows {
+		if len(r.DetailRoot) != 0 && len(r.DetailRoot) != 32 || len(r.DetailObjects) > maxAnalysisDetailNodes {
+			return 0, nil, nil, localWriteError("postgres: invalid analysis detail root")
+		}
+		if len(r.DetailObjects) != 0 && len(r.DetailRoot) != 32 {
+			return 0, nil, nil, localWriteError("postgres: unrooted analysis detail objects")
+		}
+	}
+
+	// Deduplicate by audit_id keeping last write's scalar/hint fields in batch
+	// order while unioning earlier rows' DetailObjects (earlier first, deduped
+	// by Hash) so UNNEST ON CONFLICT never hits duplicate keys or drops nodes.
 	dedupIdx := make(map[string]int, len(rows))
 	ordered := make([]AnalysisRow, 0, len(rows))
 	for _, r := range rows {
 		if pos, ok := dedupIdx[r.AuditID]; ok {
-			ordered[pos] = r
+			merged := r
+			merged.DetailObjects = mergeAnalysisDetailObjects(ordered[pos].DetailObjects, r.DetailObjects)
+			ordered[pos] = merged
 		} else {
 			dedupIdx[r.AuditID] = len(ordered)
 			ordered = append(ordered, r)
@@ -2338,12 +2503,6 @@ func queueBulkSaveAnalysisPgx(
 		seenNodes = make(map[[32]byte]struct{})
 	)
 	for _, r := range rows {
-		if len(r.DetailRoot) != 0 && len(r.DetailRoot) != 32 || len(r.DetailObjects) > maxAnalysisDetailNodes {
-			return 0, nil, nil, localWriteError("postgres: invalid analysis detail root")
-		}
-		if len(r.DetailObjects) != 0 && len(r.DetailRoot) != 32 {
-			return 0, nil, nil, localWriteError("postgres: unrooted analysis detail objects")
-		}
 		for _, node := range r.DetailObjects {
 			if len(node.Hash) != 32 || len(node.ParentHash) != 0 && len(node.ParentHash) != 32 || len(node.PayloadEnc) == 0 || bytes.Equal(node.Hash, node.ParentHash) {
 				return 0, nil, nil, localWriteError("postgres: invalid analysis detail object")

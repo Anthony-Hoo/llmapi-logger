@@ -380,7 +380,11 @@ func (b *derivedBatcher) flushProjectBatch(rows []storage.ProjectIdentityRow) {
 
 // dedupeAnalysisBatch keeps the latest row for each AuditID in order so
 // PostgreSQL INSERT ... ON CONFLICT (audit_id) DO UPDATE never sees duplicate
-// keys within a single UNNEST statement.
+// keys within a single UNNEST statement. When multiple rows share an AuditID,
+// DetailObjects from earlier discarded rows are merged ahead of the retained
+// row's DetailObjects (deduplicated by Hash, preserving topological parent
+// order) so nodes already published to MemoryLinkCache by an earlier enqueue
+// are never lost.
 func dedupeAnalysisBatch(rows []storage.AnalysisRow) []storage.AnalysisRow {
 	if len(rows) <= 1 {
 		return rows
@@ -392,11 +396,42 @@ func dedupeAnalysisBatch(rows []storage.AnalysisRow) []storage.AnalysisRow {
 	if len(lastIdx) == len(rows) {
 		return rows
 	}
+	var earlierObjs map[string][]storage.AnalysisDetailObject
+	for i, row := range rows {
+		if lastIdx[row.AuditID] != i && len(row.DetailObjects) > 0 {
+			if earlierObjs == nil {
+				earlierObjs = make(map[string][]storage.AnalysisDetailObject)
+			}
+			earlierObjs[row.AuditID] = append(earlierObjs[row.AuditID], row.DetailObjects...)
+		}
+	}
 	out := make([]storage.AnalysisRow, 0, len(lastIdx))
 	for i, row := range rows {
-		if lastIdx[row.AuditID] == i {
-			out = append(out, row)
+		if lastIdx[row.AuditID] != i {
+			continue
 		}
+		if prev := earlierObjs[row.AuditID]; len(prev) > 0 {
+			merged := make([]storage.AnalysisDetailObject, 0, len(prev)+len(row.DetailObjects))
+			seen := make(map[string]struct{}, len(prev)+len(row.DetailObjects))
+			for _, obj := range prev {
+				k := string(obj.Hash)
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				merged = append(merged, obj)
+			}
+			for _, obj := range row.DetailObjects {
+				k := string(obj.Hash)
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				merged = append(merged, obj)
+			}
+			row.DetailObjects = merged
+		}
+		out = append(out, row)
 	}
 	return out
 }

@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	defaultContentMetaCacheMax = 256_000
-	defaultBinaryMetaCacheMax  = 32_000
-	defaultTurnParentCacheMax  = 10_000
-	defaultInsightsSessionMax  = 16_384
-	defaultDetailNodeCacheMax  = 256_000
+	defaultContentMetaCacheMax     = 256_000
+	defaultBinaryMetaCacheMax      = 32_000
+	defaultTurnParentCacheMax      = 10_000
+	defaultTurnParentCacheMaxBytes = 32 << 20 // 32 MiB hard retained-ref budget
+	defaultInsightsSessionMax      = 16_384
+	defaultDetailNodeCacheMax      = 256_000
 )
 
 // writerCaches holds all single-writer zero-plaintext metadata caches.
@@ -470,8 +471,11 @@ type turnParentEntry struct {
 type turnParentCache struct {
 	mu             sync.Mutex
 	maxEntries     int
+	maxBytes       int64
+	totalBytes     int64
 	order          []string // FIFO eviction ring of TurnIDs
 	byTurnID       map[string]*turnParentEntry
+	entryBytes     map[string]int64
 	byResponseID   map[respIDKey]*turnParentEntry
 	byConvKey      map[convKey][]*turnParentEntry // newest-first, capped at parentCandidateLimit
 	byProtocol     map[string][]*turnParentEntry  // newest-first, capped at parentCandidateLimit
@@ -482,9 +486,18 @@ type turnParentCache struct {
 }
 
 func newTurnParentCache(maxEntries int) *turnParentCache {
+	return newTurnParentCacheWithBudget(maxEntries, defaultTurnParentCacheMaxBytes)
+}
+
+func newTurnParentCacheWithBudget(maxEntries int, maxBytes int64) *turnParentCache {
+	if maxBytes <= 0 {
+		maxBytes = defaultTurnParentCacheMaxBytes
+	}
 	return &turnParentCache{
 		maxEntries:     max(maxEntries, 1),
+		maxBytes:       maxBytes,
 		byTurnID:       make(map[string]*turnParentEntry, 512),
+		entryBytes:     make(map[string]int64, 512),
 		byResponseID:   make(map[respIDKey]*turnParentEntry, 256),
 		byConvKey:      make(map[convKey][]*turnParentEntry, 256),
 		byProtocol:     make(map[string][]*turnParentEntry, 8),
@@ -494,17 +507,48 @@ func newTurnParentCache(maxEntries int) *turnParentCache {
 	}
 }
 
+func estimateTurnEntryBytes(e *turnParentEntry) int64 {
+	if e == nil {
+		return 0
+	}
+	n := int64(256 + len(e.TurnID) + len(e.ConversationID) + len(e.Protocol) + len(e.ResponseID))
+	for _, ref := range e.RequestRefs {
+		n += 64 + int64(len(ref.Slot)+len(ref.ObjectHash)+len(ref.SemanticHash))
+	}
+	for _, ref := range e.ResponseRefs {
+		n += 64 + int64(len(ref.Slot)+len(ref.ObjectHash)+len(ref.SemanticHash))
+	}
+	n += int64(len(e.ChildSeqHashes)) * 48
+	return n
+}
+
 func (c *turnParentCache) SetKnownEmptyDB(empty bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.knownEmptyDB = empty
 }
 
+func (c *turnParentCache) TotalBytes() int64 {
+	c.mu.Lock()
+	v := c.totalBytes
+	c.mu.Unlock()
+	return v
+}
+
+func (c *turnParentCache) Len() int {
+	c.mu.Lock()
+	v := len(c.byTurnID)
+	c.mu.Unlock()
+	return v
+}
+
 func (c *turnParentCache) Invalidate() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.order = nil
+	c.totalBytes = 0
 	c.byTurnID = make(map[string]*turnParentEntry, 512)
+	c.entryBytes = make(map[string]int64, 512)
 	c.byResponseID = make(map[respIDKey]*turnParentEntry, 256)
 	c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
 	c.byProtocol = make(map[string][]*turnParentEntry, 8)
@@ -781,6 +825,18 @@ func (o *turnParentOverlay) Commit() {
 		c.putLocked(entry)
 	}
 	for proto, list := range o.warmedProtocols {
+		allRetained := true
+		for _, entry := range list {
+			if _, ok := c.byTurnID[entry.TurnID]; !ok {
+				allRetained = false
+				break
+			}
+		}
+		if !allRetained {
+			delete(c.byProtocol, proto)
+			delete(c.protocolWarmed, proto)
+			continue
+		}
 		c.protocolWarmed[proto] = true
 		c.byProtocol[proto] = nil
 		for _, entry := range list {
@@ -788,6 +844,18 @@ func (o *turnParentOverlay) Commit() {
 		}
 	}
 	for ck, list := range o.warmedConvKeys {
+		allRetained := true
+		for _, entry := range list {
+			if _, ok := c.byTurnID[entry.TurnID]; !ok {
+				allRetained = false
+				break
+			}
+		}
+		if !allRetained {
+			delete(c.byConvKey, ck)
+			delete(c.convKeyWarmed, ck)
+			continue
+		}
 		if _, exists := c.byConvKey[ck]; !exists && len(c.byConvKey) >= c.maxEntries {
 			c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
 			c.convKeyWarmed = make(map[convKey]bool, 256)
@@ -801,7 +869,16 @@ func (o *turnParentOverlay) Commit() {
 		}
 	}
 	for _, entry := range o.added {
-		c.putLocked(entry)
+		if !c.putLocked(entry) {
+			delete(c.byProtocol, entry.Protocol)
+			delete(c.protocolWarmed, entry.Protocol)
+			if entry.HasKeyHash {
+				ck := convKey{entry.Protocol, entry.KeyHash}
+				delete(c.byConvKey, ck)
+				delete(c.convKeyWarmed, ck)
+			}
+			continue
+		}
 		c.byProtocol[entry.Protocol] = insertTurnDesc(c.byProtocol[entry.Protocol], entry, parentCandidateLimit)
 		if entry.HasKeyHash {
 			ck := convKey{entry.Protocol, entry.KeyHash}
@@ -823,37 +900,113 @@ func (o *turnParentOverlay) Commit() {
 			for _, h := range seqHashes {
 				parent.ChildSeqHashes[h] = struct{}{}
 			}
+			newCost := estimateTurnEntryBytes(parent)
+			oldCost := c.entryBytes[parentID]
+			c.entryBytes[parentID] = newCost
+			c.totalBytes += newCost - oldCost
+		}
+	}
+	c.evictToBudgetLocked("")
+}
+
+func (c *turnParentCache) singleEntryMaxBytes() int64 {
+	limit := c.maxBytes / 4
+	if limit < 1 {
+		return c.maxBytes
+	}
+	return limit
+}
+
+func containsTurnID(list []*turnParentEntry, turnID string) bool {
+	for _, e := range list {
+		if e != nil && e.TurnID == turnID {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *turnParentCache) evictIDLocked(evictID string) {
+	c.knownEmptyDB = false
+	c.knownConvIDs = nil
+	if cost, ok := c.entryBytes[evictID]; ok {
+		c.totalBytes -= cost
+		delete(c.entryBytes, evictID)
+	}
+	if old, ok := c.byTurnID[evictID]; ok {
+		delete(c.byTurnID, evictID)
+		if old.ResponseID != "" {
+			rk := respIDKey{old.Protocol, old.ResponseID}
+			if cur := c.byResponseID[rk]; cur != nil && cur.TurnID == evictID {
+				delete(c.byResponseID, rk)
+			}
+		}
+		if containsTurnID(c.byProtocol[old.Protocol], evictID) {
+			delete(c.byProtocol, old.Protocol)
+			delete(c.protocolWarmed, old.Protocol)
+		}
+		if old.HasKeyHash {
+			ck := convKey{old.Protocol, old.KeyHash}
+			if containsTurnID(c.byConvKey[ck], evictID) {
+				delete(c.byConvKey, ck)
+				delete(c.convKeyWarmed, ck)
+			}
 		}
 	}
 }
 
-func (c *turnParentCache) putLocked(entry *turnParentEntry) {
-	if entry == nil {
-		return
-	}
-	if _, exists := c.byTurnID[entry.TurnID]; !exists {
-		if len(c.order) >= c.maxEntries {
-			evictID := c.order[0]
-			c.order = c.order[1:]
-			// Once any persisted turn is evicted from RAM, the cache no longer
-			// holds the full set of turns/conversations in PostgreSQL; clear
-			// knownEmptyDB so uncached response_ids and conversation keys always
-			// fall back to PostgreSQL instead of missing evicted parents.
-			c.knownEmptyDB = false
-			c.knownConvIDs = nil
-			if old, ok := c.byTurnID[evictID]; ok {
-				delete(c.byTurnID, evictID)
-				if old.ResponseID != "" {
-					rk := respIDKey{old.Protocol, old.ResponseID}
-					if cur := c.byResponseID[rk]; cur != nil && cur.TurnID == evictID {
-						delete(c.byResponseID, rk)
-					}
-				}
-			}
+func (c *turnParentCache) evictToBudgetLocked(protectID string) {
+	for len(c.order) > 0 && (len(c.byTurnID) > c.maxEntries || c.totalBytes > c.maxBytes) {
+		evictID := c.order[0]
+		if evictID == protectID && len(c.order) == 1 {
+			break
 		}
+		c.order = c.order[1:]
+		if evictID == protectID {
+			c.order = append(c.order, evictID)
+			continue
+		}
+		c.evictIDLocked(evictID)
+	}
+	if len(c.byTurnID) == 0 {
+		c.totalBytes = 0
+		c.order = nil
+	}
+}
+
+func (c *turnParentCache) putLocked(entry *turnParentEntry) bool {
+	if entry == nil {
+		return false
+	}
+	cost := estimateTurnEntryBytes(entry)
+	// Skip caching single oversized turns rather than flushing the entire cache.
+	if cost > c.singleEntryMaxBytes() {
+		c.knownEmptyDB = false
+		c.knownConvIDs = nil
+		if _, exists := c.byTurnID[entry.TurnID]; exists {
+			c.evictIDLocked(entry.TurnID)
+			c.order = slices.DeleteFunc(c.order, func(id string) bool { return id == entry.TurnID })
+		}
+		delete(c.byProtocol, entry.Protocol)
+		delete(c.protocolWarmed, entry.Protocol)
+		if entry.HasKeyHash {
+			ck := convKey{entry.Protocol, entry.KeyHash}
+			delete(c.byConvKey, ck)
+			delete(c.convKeyWarmed, ck)
+		}
+		return false
+	}
+
+	if oldCost, exists := c.entryBytes[entry.TurnID]; exists {
+		c.totalBytes -= oldCost
+	} else {
 		c.order = append(c.order, entry.TurnID)
 	}
 	c.byTurnID[entry.TurnID] = entry
+	c.entryBytes[entry.TurnID] = cost
+	c.totalBytes += cost
+	c.evictToBudgetLocked(entry.TurnID)
+
 	if c.knownEmptyDB && entry.ConversationID != "" {
 		if c.knownConvIDs == nil {
 			c.knownConvIDs = make(map[string]struct{}, 256)
@@ -866,6 +1019,7 @@ func (c *turnParentCache) putLocked(entry *turnParentEntry) {
 			c.byResponseID[rk] = entry
 		}
 	}
+	return true
 }
 
 func turnDescBefore(a, b *turnParentEntry) bool {

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"llmapi-logger/internal/archive"
 	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/bodycodec"
@@ -1613,6 +1615,334 @@ func TestV3DeduplicatedObjectCiphertextIntegrityDigest(t *testing.T) {
 
 	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
 		t.Fatalf("VerifyIntegrityPayloads failed after deduplicated ciphertext commits: %v", err)
+	}
+}
+
+// TestV3SaveAnalysisBatchMergesDuplicateDetailObjects verifies that when
+// multiple AnalysisRow entries for the same AuditID arrive in one batch (where
+// the later row omits detail nodes carried by the earlier row), both
+// SaveAnalysisBatch and direct queueBulkSaveAnalysisPgx deduplication preserve
+// and union all earlier DetailObjects in topological order with zero FK errors.
+func TestV3SaveAnalysisBatchMergesDuplicateDetailObjects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x7a}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeNode := func(label string, parent []byte) storage.AnalysisDetailObject {
+		h := sha256.Sum256([]byte("detail-node-" + label))
+		return storage.AnalysisDetailObject{
+			Hash:       bytes.Clone(h[:]),
+			ParentHash: bytes.Clone(parent),
+			PayloadEnc: []byte("enc-" + label),
+		}
+	}
+
+	// Seed two v3 audits.
+	for i, id := range []string{"dup-an-1", "dup-an-2"} {
+		turn := prepareV3Turn(t, store, cipher, id, "", fmt.Sprintf("resp-da-%d", i), int64(1000+i*100),
+			[]map[string]any{{"role": "user", "content": "analysis dedup " + id}}, "ok")
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, int64(900+i*100), int64(1000+i*100), &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+	}
+
+	// 1. Public SaveAnalysisBatch with duplicate AuditID.
+	a1 := makeNode("b1-A", nil)
+	b1 := makeNode("b1-B", a1.Hash)
+	c1 := makeNode("b1-C", b1.Hash)
+	baseRow := func(id string, at int64, root []byte, objs []storage.AnalysisDetailObject) AnalysisRow {
+		return AnalysisRow{
+			AuditID:         id,
+			AnalysisVersion: 1,
+			AnalyzedAtNS:    at,
+			Protocol:        "openai",
+			StartedAtNS:     1000,
+			DetailRoot:      root,
+			DetailObjects:   objs,
+		}
+	}
+	if err := store.SaveAnalysisBatch(ctx, []AnalysisRow{
+		baseRow("dup-an-1", 1100, b1.Hash, []storage.AnalysisDetailObject{a1, b1}),
+		baseRow("dup-an-1", 1200, c1.Hash, []storage.AnalysisDetailObject{c1}),
+	}); err != nil {
+		t.Fatalf("SaveAnalysisBatch duplicate AuditID failed: %v", err)
+	}
+
+	// 2. Direct queueBulkSaveAnalysisPgx single-wave call with duplicate AuditID.
+	a2 := makeNode("b2-A", nil)
+	b2 := makeNode("b2-B", a2.Hash)
+	c2 := makeNode("b2-C", b2.Hash)
+	err = store.withPgxConn(ctx, func(conn *pgx.Conn) error {
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		wb := &pgx.Batch{}
+		var obsolete [][]byte
+		_, _, _, err = queueBulkSaveAnalysisPgx(ctx, tx, store, []AnalysisRow{
+			baseRow("dup-an-2", 1300, b2.Hash, []storage.AnalysisDetailObject{a2, b2}),
+			baseRow("dup-an-2", 1400, c2.Hash, []storage.AnalysisDetailObject{c2}),
+		}, false, nil, wb, &obsolete)
+		if err != nil {
+			return err
+		}
+		if _, err := sendPgxBatchAndDrain(ctx, tx, wb); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+	if err != nil {
+		t.Fatalf("direct queueBulkSaveAnalysisPgx duplicate AuditID failed: %v", err)
+	}
+
+	// Verify both audits point to their final DetailRoot (c1/c2) and all 6 nodes exist.
+	for _, tc := range []struct {
+		id   string
+		root []byte
+		all  [][]byte
+	}{
+		{"dup-an-1", c1.Hash, [][]byte{a1.Hash, b1.Hash, c1.Hash}},
+		{"dup-an-2", c2.Hash, [][]byte{a2.Hash, b2.Hash, c2.Hash}},
+	} {
+		var gotRoot []byte
+		if err := store.readerDB.QueryRowContext(ctx, `SELECT detail_root FROM audit_analysis WHERE audit_id = $1`, tc.id).Scan(&gotRoot); err != nil {
+			t.Fatalf("query detail_root %s: %v", tc.id, err)
+		}
+		if !bytes.Equal(gotRoot, tc.root) {
+			t.Fatalf("%s detail_root = %x, want %x", tc.id, gotRoot, tc.root)
+		}
+		existing, err := store.ExistingAnalysisDetailObjects(ctx, tc.all)
+		if err != nil || len(existing) != 3 {
+			t.Fatalf("ExistingAnalysisDetailObjects(%s) = %d, err=%v (want 3)", tc.id, len(existing), err)
+		}
+	}
+}
+
+// TestV3TurnParentCacheByteBudgetEvictionAndOversizedSkip verifies that
+// turnParentCache enforces its retained-reference byte budget without drift,
+// clears knownEmptyDB on byte-budget eviction so evicted parents fall back to
+// PG, and skips single oversized entries without wiping unrelated cached entries.
+func TestV3TurnParentCacheByteBudgetEvictionAndOversizedSkip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x7b}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const maxBytes int64 = 4096 // singleEntryMaxBytes = 1024
+	store.caches.turns = newTurnParentCacheWithBudget(1000, maxBytes)
+	store.caches.turns.SetKnownEmptyDB(true)
+
+	// Commit 6 small turns (~500-650B each) -> exceeds 4096B budget while far below 1000 entries.
+	rootMsg := map[string]any{"role": "user", "content": "byte-budget root prompt alpha"}
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("bb-small-%d", i)
+		msgs := []map[string]any{
+			{"role": "user", "content": fmt.Sprintf("byte-budget msg %d-a", i)},
+			{"role": "user", "content": fmt.Sprintf("byte-budget msg %d-b", i)},
+			{"role": "user", "content": fmt.Sprintf("byte-budget msg %d-c", i)},
+		}
+		if i == 1 {
+			msgs = []map[string]any{rootMsg, {"role": "user", "content": "byte-budget extra 1-b"}, {"role": "user", "content": "byte-budget extra 1-c"}}
+		}
+		turn := prepareV3Turn(t, store, cipher, id, "", fmt.Sprintf("resp-bb-%d", i), int64(i*1000), msgs, fmt.Sprintf("bb reply %d", i))
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, int64(i*1000-100), int64(i*1000), &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+		if got := store.caches.turns.TotalBytes(); got > maxBytes {
+			t.Fatalf("after %s: TotalBytes=%d exceeds maxBytes=%d", id, got, maxBytes)
+		}
+	}
+	if store.caches.turns.KnownEmptyDB() {
+		t.Fatal("expected KnownEmptyDB() == false after byte-budget eviction")
+	}
+	retainedBeforeBig := store.caches.turns.Len()
+	if retainedBeforeBig == 0 || retainedBeforeBig >= 6 {
+		t.Fatalf("expected partial byte-budget retention (0 < len < 6), got %d", retainedBeforeBig)
+	}
+
+	// Oversized single turn (12 messages -> > 1024B single-entry cap) must be skipped
+	// without wiping already-retained small entries.
+	bigMsgs := make([]map[string]any, 12)
+	for i := range bigMsgs {
+		bigMsgs[i] = map[string]any{"role": "user", "content": fmt.Sprintf("oversized turn message #%02d", i)}
+	}
+	bigTurn := prepareV3Turn(t, store, cipher, "bb-big", "", "resp-bb-big", 7000, bigMsgs, "big reply")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "bb-big", 6900, 7000, &bigTurn, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit bb-big: %v", err)
+	}
+	if store.caches.turns.Len() != retainedBeforeBig {
+		t.Fatalf("oversized turn wiped cache: len=%d, want %d", store.caches.turns.Len(), retainedBeforeBig)
+	}
+	if got := store.caches.turns.TotalBytes(); got > maxBytes {
+		t.Fatalf("after bb-big: TotalBytes=%d exceeds maxBytes=%d", got, maxBytes)
+	}
+
+	// Follow-ups referencing both the evicted turn (bb-small-1) and skipped oversized turn
+	// (bb-big) must fall back to PG and link accurately.
+	followEvicted := prepareV3Turn(t, store, cipher, "bb-follow-1", "resp-bb-1", "resp-bb-f1", 8000,
+		[]map[string]any{rootMsg, {"role": "user", "content": "byte-budget extra 1-b"}, {"role": "user", "content": "byte-budget extra 1-c"}, {"role": "assistant", "content": "bb reply 1"}, {"role": "user", "content": "after byte eviction"}}, "f1 reply")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "bb-follow-1", 7900, 8000, &followEvicted, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit bb-follow-1: %v", err)
+	}
+	followBig := prepareV3Turn(t, store, cipher, "bb-follow-big", "resp-bb-big", "resp-bb-fb", 9000,
+		append(slices.Clone(bigMsgs), map[string]any{"role": "assistant", "content": "big reply"}, map[string]any{"role": "user", "content": "after oversized skip"}), "fb reply")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "bb-follow-big", 8900, 9000, &followBig, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit bb-follow-big: %v", err)
+	}
+	d1, err := store.QueryAuditDetail(ctx, "bb-follow-1", nil)
+	if err != nil || d1.TurnGraph == nil || d1.TurnGraph.ParentTurnID == nil || *d1.TurnGraph.ParentTurnID != "bb-small-1" {
+		t.Fatalf("bb-follow-1 parent = %+v, err=%v (want bb-small-1)", d1.TurnGraph, err)
+	}
+	dBig, err := store.QueryAuditDetail(ctx, "bb-follow-big", nil)
+	if err != nil || dBig.TurnGraph == nil || dBig.TurnGraph.ParentTurnID == nil || *dBig.TurnGraph.ParentTurnID != "bb-big" {
+		t.Fatalf("bb-follow-big parent = %+v, err=%v (want bb-big)", dBig.TurnGraph, err)
+	}
+
+	store.caches.turns.Invalidate()
+	if got := store.caches.turns.TotalBytes(); got != 0 {
+		t.Fatalf("TotalBytes after Invalidate = %d, want 0", got)
+	}
+	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
+		t.Fatalf("VerifyIntegrityPayloads after byte-budget test: %v", err)
+	}
+}
+
+// TestV3BatchedAncestorHydrationDeepBranchedChain verifies that cold warming
+// hydrateTurnEntriesBatchPgx on a deep 42-turn branched conversation tree
+// reconstructs exact RequestRefs, ResponseRefs, ChainDepth, and parent links
+// identically to uncached reconstruction using a single recursive CTE + shared memo.
+func TestV3BatchedAncestorHydrationDeepBranchedChain(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x7c}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a 25-turn shared trunk, then Branch A (9 turns off turn 25) and
+	// Branch B (8 turns off turn 15) -> 42 turns total (> parentCandidateLimit=32).
+	var trunkMsgs []map[string]any
+	var branch15Msgs []map[string]any
+	ts := int64(1000)
+	for i := 1; i <= 25; i++ {
+		id := fmt.Sprintf("hyd-trunk-%02d", i)
+		trunkMsgs = append(trunkMsgs, map[string]any{"role": "user", "content": fmt.Sprintf("trunk user turn %02d", i)})
+		reply := fmt.Sprintf("trunk assistant reply %02d", i)
+		turn := prepareV3Turn(t, store, cipher, id, "", "", ts, trunkMsgs, reply)
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, ts-100, ts, &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+		trunkMsgs = append(trunkMsgs, map[string]any{"role": "assistant", "content": reply})
+		if i == 15 {
+			branch15Msgs = slices.Clone(trunkMsgs)
+		}
+		ts += 1000
+	}
+
+	branchAMsgs := slices.Clone(trunkMsgs)
+	for i := 1; i <= 9; i++ {
+		id := fmt.Sprintf("hyd-branchA-%02d", i)
+		branchAMsgs = append(branchAMsgs, map[string]any{"role": "user", "content": fmt.Sprintf("branch A user %02d", i)})
+		reply := fmt.Sprintf("branch A reply %02d", i)
+		turn := prepareV3Turn(t, store, cipher, id, "", "", ts, branchAMsgs, reply)
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, ts-100, ts, &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+		branchAMsgs = append(branchAMsgs, map[string]any{"role": "assistant", "content": reply})
+		ts += 1000
+	}
+
+	branchBMsgs := slices.Clone(branch15Msgs)
+	for i := 1; i <= 8; i++ {
+		id := fmt.Sprintf("hyd-branchB-%02d", i)
+		branchBMsgs = append(branchBMsgs, map[string]any{"role": "user", "content": fmt.Sprintf("branch B user %02d", i)})
+		reply := fmt.Sprintf("branch B reply %02d", i)
+		turn := prepareV3Turn(t, store, cipher, id, "", "", ts, branchBMsgs, reply)
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, ts-100, ts, &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+		branchBMsgs = append(branchBMsgs, map[string]any{"role": "assistant", "content": reply})
+		ts += 1000
+	}
+
+	// Invalidate turnParentCache to force cold batched recursive CTE hydration
+	// across all 32 newest candidates sharing the deep branched trunk.
+	store.caches.turns.Invalidate()
+
+	nextAMsgs := append(slices.Clone(branchAMsgs), map[string]any{"role": "user", "content": "cold hydrated branch A continuation"})
+	nextATurn := prepareV3Turn(t, store, cipher, "hyd-next-A", "", "", ts, nextAMsgs, "next A reply")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "hyd-next-A", ts-100, ts, &nextATurn, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit hyd-next-A: %v", err)
+	}
+	ts += 1000
+
+	nextBMsgs := append(slices.Clone(branchBMsgs), map[string]any{"role": "user", "content": "cold hydrated branch B continuation"})
+	nextBTurn := prepareV3Turn(t, store, cipher, "hyd-next-B", "", "", ts, nextBMsgs, "next B reply")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "hyd-next-B", ts-100, ts, &nextBTurn, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit hyd-next-B: %v", err)
+	}
+
+	dA, err := store.QueryAuditDetail(ctx, "hyd-next-A", nil)
+	if err != nil || dA.TurnGraph == nil || dA.TurnGraph.ParentTurnID == nil || *dA.TurnGraph.ParentTurnID != "hyd-branchA-09" {
+		t.Fatalf("hyd-next-A parent = %+v, err=%v (want hyd-branchA-09)", dA.TurnGraph, err)
+	}
+	dB, err := store.QueryAuditDetail(ctx, "hyd-next-B", nil)
+	if err != nil || dB.TurnGraph == nil || dB.TurnGraph.ParentTurnID == nil || *dB.TurnGraph.ParentTurnID != "hyd-branchB-08" {
+		t.Fatalf("hyd-next-B parent = %+v, err=%v (want hyd-branchB-08)", dB.TurnGraph, err)
+	}
+	if dA.TurnGraph.ConversationID != dB.TurnGraph.ConversationID {
+		t.Fatalf("branched turns split conversations: A=%s B=%s", dA.TurnGraph.ConversationID, dB.TurnGraph.ConversationID)
+	}
+	// Verify hydrated ChainDepth in turnParentCache matches exact DB recursive chain depth.
+	sqlDepth := func(turnID string) int {
+		var depth int
+		err := store.readerDB.QueryRowContext(ctx, `
+WITH RECURSIVE c(id, pid, d) AS (
+    SELECT turn_id, parent_turn_id, 1 FROM turns WHERE turn_id = $1
+    UNION ALL
+    SELECT t.turn_id, t.parent_turn_id, c.d + 1 FROM turns t JOIN c ON t.turn_id = c.pid
+)
+SELECT MAX(d) FROM c`, turnID).Scan(&depth)
+		if err != nil {
+			t.Fatalf("sqlDepth(%s): %v", turnID, err)
+		}
+		return depth
+	}
+	ov := store.caches.turns.NewOverlay()
+	wantDepthA := sqlDepth("hyd-next-A")
+	wantDepthB := sqlDepth("hyd-next-B")
+	if wantDepthA < 30 || wantDepthB < 20 {
+		t.Fatalf("expected deep branched chains, got depthA=%d depthB=%d", wantDepthA, wantDepthB)
+	}
+	if eA, ok := ov.GetByTurnID("hyd-next-A"); !ok || eA.ChainDepth != wantDepthA {
+		t.Fatalf("hyd-next-A cached ChainDepth = %d (ok=%v), want %d", eA.ChainDepth, ok, wantDepthA)
+	}
+	if eB, ok := ov.GetByTurnID("hyd-next-B"); !ok || eB.ChainDepth != wantDepthB {
+		t.Fatalf("hyd-next-B cached ChainDepth = %d (ok=%v), want %d", eB.ChainDepth, ok, wantDepthB)
+	}
+	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
+		t.Fatalf("VerifyIntegrityPayloads after deep batched hydration: %v", err)
 	}
 }
 

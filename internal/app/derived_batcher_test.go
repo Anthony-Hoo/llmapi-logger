@@ -1110,3 +1110,92 @@ func TestInlineDropAndAsyncPersistFailureRequeueForBackfill(t *testing.T) {
 
 	waitBothSaved(queueFullID, "inline-queue-full-drop")
 }
+
+func TestDedupeAnalysisBatchMergesDetailObjectsInOrder(t *testing.T) {
+	hashA := bytes.Repeat([]byte{0xA1}, 32)
+	hashB := bytes.Repeat([]byte{0xB2}, 32)
+	hashC := bytes.Repeat([]byte{0xC3}, 32)
+	objA := storage.AnalysisDetailObject{Hash: hashA, PayloadEnc: []byte("enc-A")}
+	objB := storage.AnalysisDetailObject{Hash: hashB, ParentHash: hashA, PayloadEnc: []byte("enc-B")}
+	objC := storage.AnalysisDetailObject{Hash: hashC, ParentHash: hashB, PayloadEnc: []byte("enc-C")}
+
+	// Direct dedupe check: earlier row carries [objA, objB]; later row for the
+	// same AuditID omits objA (already in MemoryLinkCache) and carries [objB, objC].
+	// Retained row must keep the latest row's scalar fields and merge
+	// [objA, objB, objC] in topological order with duplicates removed.
+	merged := dedupeAnalysisBatch([]storage.AnalysisRow{
+		{AuditID: "dup-1", AnalysisVersion: 1, DetailRoot: hashB, DetailObjects: []storage.AnalysisDetailObject{objA, objB}},
+		{AuditID: "other", AnalysisVersion: 2},
+		{AuditID: "dup-1", AnalysisVersion: 2, DetailRoot: hashC, DetailObjects: []storage.AnalysisDetailObject{objB, objC}},
+	})
+	if len(merged) != 2 {
+		t.Fatalf("len(merged) = %d, want 2", len(merged))
+	}
+	gotDup := merged[1]
+	if gotDup.AuditID != "dup-1" || gotDup.AnalysisVersion != 2 || !bytes.Equal(gotDup.DetailRoot, hashC) {
+		t.Fatalf("unexpected retained row: %+v", gotDup)
+	}
+	if len(gotDup.DetailObjects) != 3 ||
+		!bytes.Equal(gotDup.DetailObjects[0].Hash, hashA) ||
+		!bytes.Equal(gotDup.DetailObjects[1].Hash, hashB) ||
+		!bytes.Equal(gotDup.DetailObjects[2].Hash, hashC) {
+		t.Fatalf("unexpected merged DetailObjects order: %+v", gotDup.DetailObjects)
+	}
+
+	// End-to-end derivedBatcher check against fkCheckingAnalysisStore:
+	// hold the first flush open while enqueueing two AnalysisRows for the same
+	// AuditID (row 1: [objA, objB]; row 2: [objC] referencing objB) so they
+	// coalesce into one batch, then release and assert 0 FK violations and all
+	// 3 detail objects persisted!
+	store := newFKCheckingAnalysisStore()
+	store.blockFirst = make(chan struct{}, 1)
+	store.releaseFirst = make(chan struct{})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	b := newDerivedBatcher(store, logger)
+	if b == nil {
+		t.Fatal("expected non-nil derivedBatcher")
+	}
+
+	if err := b.enqueueAnalysis(context.Background(), storage.AnalysisRow{AuditID: "blocker-row"}); err != nil {
+		t.Fatal(err)
+	}
+	<-store.blockFirst
+
+	if err := b.enqueueAnalysis(context.Background(), storage.AnalysisRow{
+		AuditID:         "dup-fk",
+		AnalysisVersion: 1,
+		DetailRoot:      hashB,
+		DetailObjects:   []storage.AnalysisDetailObject{objA, objB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.enqueueAnalysis(context.Background(), storage.AnalysisRow{
+		AuditID:         "dup-fk",
+		AnalysisVersion: 2,
+		DetailRoot:      hashC,
+		DetailObjects:   []storage.AnalysisDetailObject{objC},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	close(store.releaseFirst)
+	b.Close()
+
+	if fk := store.fkErrors.Load(); fk != 0 {
+		t.Fatalf("expected 0 FK violations on coalesced duplicate AuditID, got %d", fk)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	saved, ok := store.rows["dup-fk"]
+	if !ok {
+		t.Fatal("expected dup-fk row to be persisted")
+	}
+	if saved.AnalysisVersion != 2 || !bytes.Equal(saved.DetailRoot, hashC) {
+		t.Fatalf("expected latest dup-fk row fields, got version=%d root=%x", saved.AnalysisVersion, saved.DetailRoot)
+	}
+	for name, h := range map[string][]byte{"objA": hashA, "objB": hashB, "objC": hashC} {
+		if _, exists := store.objects[string(h)]; !exists {
+			t.Fatalf("expected %s to be persisted in analysis_detail_objects", name)
+		}
+	}
+}
