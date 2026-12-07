@@ -139,17 +139,170 @@ func TestSkillPublicContent(t *testing.T) {
 	}
 }
 
+// Section headings of troubleshooting.md: server codes and client-local codes
+// (agentapi.CodeSpec.Local) are listed apart.
+const (
+	troubleshootingServerSection = "## Errors from the server"
+	troubleshootingClientSection = "## Errors from the client itself"
+)
+
+// TestTroubleshootingCoversEveryCode: troubleshooting.md has exactly one row
+// per code of agentapi's error table, with the table's exit code, under the
+// section that says who produces it; and every code it lists still exists.
+// An agent decides what to do by error.code alone, so a missing row leaves it
+// without a recovery, a row for a removed code teaches it a code it will never
+// see, and a code in the wrong section sends it to look for the cause on the
+// wrong side (a client-local code never reaches the server's logs).
 func TestTroubleshootingCoversEveryCode(t *testing.T) {
 	content := skillFiles(t)["references/troubleshooting.md"]
-	for _, spec := range agentapi.Codes() {
-		row := regexp.MustCompile("(?m)^\\| `" + string(spec.Code) + "` \\| ([0-9]) \\|")
-		match := row.FindStringSubmatch(content)
-		if match == nil {
-			t.Errorf("troubleshooting.md has no row for %s", spec.Code)
+	rowPattern := regexp.MustCompile("^\\| `([A-Z_]+)` \\| ([0-9]) \\|")
+	section := ""
+	rows := map[agentapi.Code]struct {
+		exit    string
+		section string
+	}{}
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			section = line
 			continue
 		}
-		if match[1] != string(rune('0'+spec.ExitCode)) {
-			t.Errorf("troubleshooting.md gives %s exit %s, the table says %d", spec.Code, match[1], spec.ExitCode)
+		match := rowPattern.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		code := agentapi.Code(match[1])
+		if _, dup := rows[code]; dup {
+			t.Errorf("troubleshooting.md has two rows for %s; keep one row per error code.", code)
+		}
+		rows[code] = struct {
+			exit    string
+			section string
+		}{match[2], section}
+		spec, ok := agentapi.Lookup(code)
+		if !ok {
+			t.Errorf("troubleshooting.md has a row for %s, which is not in agentapi's error table; remove the row or rename it to the real code, because an agent will never see this code.", code)
+			continue
+		}
+		want := troubleshootingServerSection
+		if spec.Local {
+			want = troubleshootingClientSection
+		}
+		if section != want {
+			t.Errorf("troubleshooting.md lists %s under %q, but agentapi says it is a %s code; move the row to %q so the agent looks for the cause on the right side.",
+				code, section, map[bool]string{true: "client-local", false: "server"}[spec.Local], want)
+		}
+	}
+	for _, spec := range agentapi.Codes() {
+		row, ok := rows[spec.Code]
+		if !ok {
+			t.Errorf("troubleshooting.md has no row for %s; add one with its exit code and what the agent should do, because agents decide by error.code alone.", spec.Code)
+			continue
+		}
+		if row.exit != strconv.Itoa(spec.ExitCode) {
+			t.Errorf("troubleshooting.md gives %s exit %s, agentapi's error table says %d; correct the row.", spec.Code, row.exit, spec.ExitCode)
+		}
+	}
+}
+
+// skillSection returns the body of the "## title" section of a Markdown file.
+func skillSection(t *testing.T, content, title string) string {
+	t.Helper()
+	start := strings.Index(content, "\n## "+title+"\n")
+	if start < 0 {
+		t.Fatalf("SKILL.md has no %q section; the checks of the Skill against the client read it, so keep the heading.", "## "+title)
+	}
+	body := content[start+len("\n## "+title+"\n"):]
+	if end := strings.Index(body, "\n## "); end >= 0 {
+		body = body[:end]
+	}
+	return body
+}
+
+// TestSkillCommandGroupsMatchCLI: the "Command groups" list of SKILL.md names
+// every llmaudit command, and only real ones, written as `group a|b|c` or as
+// a single `command`. It is the agent's map of what exists; a command missing
+// from it is one the agent does not know to use, and a command that no longer
+// exists fails with INVALID_ARGUMENT unknown_command.
+func TestSkillCommandGroupsMatchCLI(t *testing.T) {
+	section := skillSection(t, skillFiles(t)["SKILL.md"], "Command groups")
+	documented := map[string]bool{}
+	for _, line := range strings.Split(section, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		for _, span := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(line, -1) {
+			words := strings.Fields(span[1])
+			switch len(words) {
+			case 1:
+				documented[words[0]] = true
+			case 2:
+				for _, command := range strings.Split(words[1], "|") {
+					documented[words[0]+" "+command] = true
+				}
+			default:
+				t.Errorf("SKILL.md Command groups lists %q; write a group as `group a|b|c` or a command on its own.", span[1])
+			}
+		}
+	}
+	existing := map[string]bool{}
+	for _, route := range agentcli.Routes() {
+		existing[route.Command] = true
+	}
+	if len(existing) < 30 {
+		t.Fatalf("agentcli.Routes() names only %d commands; the extraction is broken", len(existing))
+	}
+	for command := range existing {
+		if !documented[command] {
+			t.Errorf("SKILL.md Command groups does not list `%s`; add it to its group's line so agents know the command exists.", command)
+		}
+	}
+	for command := range documented {
+		if !existing[command] {
+			t.Errorf("SKILL.md Command groups lists `%s`, which is not an llmaudit command; remove it or use the real name.", command)
+		}
+	}
+}
+
+// TestSkillExitCodeTable: the exit code table of SKILL.md has one row for each
+// exit code the client uses and no other, and every error code a row names in
+// backticks exits with that row's code. Agents branch on the exit code before
+// they read error.code (exit 4: stop and ask the user to log in; exit 5: stop),
+// so a wrong row makes them retry what they must not or stop where they could
+// recover.
+func TestSkillExitCodeTable(t *testing.T) {
+	section := skillSection(t, skillFiles(t)["SKILL.md"], "Exit codes")
+	used := map[int]bool{agentapi.ExitOK: true, agentapi.ExitOperationFails: true}
+	for _, spec := range agentapi.Codes() {
+		used[spec.ExitCode] = true
+	}
+	documented := map[int]bool{}
+	rowPattern := regexp.MustCompile(`^\| ([0-9]+) \|(.*)$`)
+	codePattern := regexp.MustCompile("`([A-Z][A-Z_]+)`")
+	for _, line := range strings.Split(section, "\n") {
+		match := rowPattern.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		exit, _ := strconv.Atoi(match[1])
+		if documented[exit] {
+			t.Errorf("SKILL.md exit code table has two rows for exit %d; keep one.", exit)
+		}
+		documented[exit] = true
+		if !used[exit] {
+			t.Errorf("SKILL.md exit code table has a row for exit %d, which llmaudit never returns; remove it.", exit)
+		}
+		for _, code := range codePattern.FindAllStringSubmatch(match[2], -1) {
+			spec, ok := agentapi.Lookup(agentapi.Code(code[1]))
+			if !ok {
+				t.Errorf("SKILL.md exit code table names %s under exit %d, but that is not an error code; use the real code from agentapi.", code[1], exit)
+			} else if spec.ExitCode != exit {
+				t.Errorf("SKILL.md exit code table names %s under exit %d, but it exits with %d; move it to the right row.", code[1], exit, spec.ExitCode)
+			}
+		}
+	}
+	for exit := range used {
+		if !documented[exit] {
+			t.Errorf("SKILL.md exit code table has no row for exit %d, which llmaudit returns; add a row saying what the agent does.", exit)
 		}
 	}
 }
