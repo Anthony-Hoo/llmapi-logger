@@ -13,6 +13,7 @@ import (
 	base "llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/policyclass"
 	"llmapi-logger/internal/parser/protocolutil"
+	"llmapi-logger/internal/parser/streamevidence"
 )
 
 const (
@@ -39,7 +40,8 @@ func (implementation *Parser) Name() string { return implementation.name }
 func (*Parser) Version() string             { return version }
 
 func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Result {
-	result := base.Result{Status: base.StatusOK}
+	exchange := &base.ParsedExchange{}
+	result := base.Result{Status: base.StatusOK, Exchange: exchange}
 	parsedSides := 0
 	partial := false
 
@@ -53,12 +55,13 @@ func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Re
 			partial = true
 		} else {
 			parsedSides++
+			exchange.RequestRoot = root
 			parseRequest(root, &result)
 		}
 	}
 	if input.Response.Present {
 		if base.LooksLikeSSE(input.Response.ContentType, input.Response.Data) {
-			if err := parseStream(input.Response.Data, &result); err != nil {
+			if err := parseStream(input.Response.Data, &result, exchange); err != nil {
 				partial = true
 			} else {
 				parsedSides++
@@ -66,7 +69,7 @@ func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Re
 		} else if looksLikeJSONArray(input.Response.Data) {
 			// streamGenerateContent without alt=sse answers with one JSON array of
 			// the same chunk objects an SSE stream would carry.
-			if err := parseArrayStream(input.Response.Data, &result); err != nil {
+			if err := parseArrayStream(input.Response.Data, &result, exchange); err != nil {
 				partial = true
 			} else {
 				parsedSides++
@@ -79,6 +82,8 @@ func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Re
 				parsedSides++
 				observed := false
 				result.ObservedStream = &observed
+				exchange.ResponseRoot = root
+				exchange.ResponseParsed = true
 				parseResponse(root, &result)
 				appendResponseConversation(root, &result)
 			}
@@ -155,24 +160,32 @@ func parseResponse(root map[string]any, result *base.Result) {
 	mergeToolCount(result, toolCount)
 }
 
-func parseStream(data []byte, result *base.Result) error {
+func parseStream(data []byte, result *base.Result, exchange *base.ParsedExchange) error {
 	events, tailClosed := base.DecodeSSEWithStatus(data)
 	if len(events) == 0 {
 		return errEmptySSE
 	}
+	decoded, markerErr := streamevidence.DecodeEvents(events)
 	observed := true
 	result.ObservedStream = &observed
-	if !accumulateStream(events, result) {
+	valid, malformed := accumulateStreamDecoded(decoded, result)
+	if !valid {
 		return errors.New("gemini parser: no valid SSE event")
 	}
-	fold := foldStream(events)
+	fold := foldStreamDecoded(decoded, markerErr)
 	switch {
-	case streamMalformed(events):
+	case malformed:
 		markPartial(result, "invalid_sse_event")
 	case !tailClosed:
 		markPartial(result, "unterminated_sse_event")
 	default:
 		checkComplete(fold, result)
+	}
+	if exchange != nil {
+		exchange.StreamState = &cachedStream{events: events, fold: fold}
+		exchange.ResponseRoot = fold.body
+		exchange.StopReason = fold.stopReason
+		exchange.ResponseParsed = true
 	}
 	// The conversation is read from the folded body, so a stream and the same
 	// answer without streaming yield the same conversation.
@@ -200,28 +213,19 @@ func markPartial(result *base.Result, code string) {
 	}
 }
 
-// accumulateStream folds every chunk object into result, so the last usage
-// snapshot wins and tool calls add up. It reports whether any chunk was valid.
-func accumulateStream(events []base.SSEEvent, result *base.Result) bool {
-	valid := 0
-	for _, event := range events {
-		root, err := protocolutil.Object(event.Data)
-		if err != nil {
+// accumulateStreamDecoded folds every decoded chunk object into result, so the
+// last usage snapshot wins and tool calls add up. It reports whether any chunk
+// was valid and whether any chunk failed object decoding.
+func accumulateStreamDecoded(decoded []streamevidence.Event, result *base.Result) (valid bool, malformed bool) {
+	for _, event := range decoded {
+		if event.Object == nil {
+			malformed = true
 			continue
 		}
-		valid++
-		parseResponse(root, result)
+		valid = true
+		parseResponse(event.Object, result)
 	}
-	return valid > 0
-}
-
-func streamMalformed(events []base.SSEEvent) bool {
-	for _, event := range events {
-		if _, err := protocolutil.Object(event.Data); err != nil {
-			return true
-		}
-	}
-	return false
+	return valid, malformed
 }
 
 func looksLikeJSONArray(data []byte) bool {
@@ -232,21 +236,29 @@ func looksLikeJSONArray(data []byte) bool {
 // parseArrayStream handles a streamGenerateContent response delivered as a JSON
 // array. Each element is treated exactly like one SSE event, so the result
 // matches an equivalent SSE stream.
-func parseArrayStream(data []byte, result *base.Result) error {
+func parseArrayStream(data []byte, result *base.Result, exchange *base.ParsedExchange) error {
 	events, err := arrayEvents(data)
 	if err != nil {
 		return err
 	}
+	decoded, markerErr := streamevidence.DecodeEvents(events)
 	observed := true
 	result.ObservedStream = &observed
-	if !accumulateStream(events, result) {
+	valid, malformed := accumulateStreamDecoded(decoded, result)
+	if !valid {
 		return errors.New("gemini parser: no valid JSON array element")
 	}
-	fold := foldStream(events)
-	if streamMalformed(events) {
+	fold := foldStreamDecoded(decoded, markerErr)
+	if malformed {
 		markPartial(result, "invalid_event")
 	} else {
 		checkComplete(fold, result)
+	}
+	if exchange != nil {
+		exchange.StreamState = &cachedStream{events: events, fold: fold}
+		exchange.ResponseRoot = fold.body
+		exchange.StopReason = fold.stopReason
+		exchange.ResponseParsed = true
 	}
 	appendResponseConversation(fold.body, result)
 	return nil

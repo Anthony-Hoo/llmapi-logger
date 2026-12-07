@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"llmapi-logger/internal/bodycodec"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/security"
 	"llmapi-logger/internal/storage"
@@ -62,15 +63,23 @@ func (worker *Worker) loadRequestHeaders(ctx context.Context, auditID string, na
 	if err != nil {
 		return nil, err
 	}
-	if source.CaptureVersion == storage.CaptureVersion2 {
+	switch source.CaptureVersion {
+	case storage.CaptureVersion2:
 		return worker.filterBlockHeaders(auditID, source, names)
+	case storage.CaptureVersion3:
+		return worker.filterCaptureBlockHeaders(auditID, source, names)
+	default:
+		return worker.decryptRequestHeaderRows(auditID, source.Rows)
 	}
-	return worker.decryptRequestHeaderRows(auditID, source.Rows)
 }
 
 // decryptRequestHeaderRows decrypts the version 1 rows the allowlist
 // selected, in the order given. Any failure discards the partial set.
 func (worker *Worker) decryptRequestHeaderRows(auditID string, evidence []storage.HeaderEvidence) (http.Header, error) {
+	return decryptRequestHeaderRowsWith(worker.cipher, auditID, evidence)
+}
+
+func decryptRequestHeaderRowsWith(cipher security.Cipher, auditID string, evidence []storage.HeaderEvidence) (http.Header, error) {
 	if len(evidence) == 0 {
 		return nil, nil
 	}
@@ -80,7 +89,7 @@ func (worker *Worker) decryptRequestHeaderRows(auditID string, evidence []storag
 		if err != nil {
 			return nil, fmt.Errorf("parser: request header AAD: %w", err)
 		}
-		plaintext, err := worker.cipher.Decrypt(aad, header.ValueEnc)
+		plaintext, err := cipher.Decrypt(aad, header.ValueEnc)
 		if err != nil || len(plaintext) != header.ValueLength {
 			clear(plaintext)
 			return nil, errors.New("parser: request header integrity failure")
@@ -103,10 +112,50 @@ func (worker *Worker) filterBlockHeaders(auditID string, source storage.HeaderSo
 	return selectAllowlisted(values, names), nil
 }
 
+// filterCaptureBlockHeaders opens a capture version 3 audit_capture_blocks
+// sealed headers+URI blob, verifies its stage set, clears the URI and every
+// non-allowlisted header value, and returns the allowlisted request_received
+// headers in the same order as v1/v2.
+func (worker *Worker) filterCaptureBlockHeaders(auditID string, source storage.HeaderSource, names []string) (http.Header, error) {
+	block := source.CaptureBlock
+	if block == nil {
+		if len(source.StageSet) == 0 {
+			return nil, nil
+		}
+		return nil, errors.New("parser: request header integrity failure")
+	}
+	if len(block.SealedEnc) == 0 {
+		if len(source.StageSet) == 0 || source.CaptureFailed || source.Interrupted {
+			return nil, nil
+		}
+		return nil, errors.New("parser: request header integrity failure")
+	}
+	requestURI, stages, err := captureblock.OpenHeadersAndURI(worker.cipher, auditID, block.SealedComp, block.SealedLen, block.SealedEnc)
+	if err != nil {
+		return nil, errors.New("parser: request header integrity failure")
+	}
+	clear(requestURI)
+	values := headerblock.Flatten(stages)
+	if !source.CaptureFailed && !source.Interrupted {
+		if err := headerblock.CheckStageSet(stages, source.StageSet); err != nil {
+			for _, value := range values {
+				clear(value.Value)
+			}
+			return nil, errors.New("parser: request header integrity failure")
+		}
+	}
+	return selectAllowlisted(values, names), nil
+}
+
 // selectAllowlisted keeps, from a flat list of Header values, the
 // request_received Headers whose lower-case name is on the allowlist, in the
-// version 1 query's order. It clears every value it was given.
+// version 1 query's order. When clearValues is true, it clears every value it
+// was given.
 func selectAllowlisted(values []headerblock.Value, names []string) http.Header {
+	return selectAllowlistedWithClear(values, names, true)
+}
+
+func selectAllowlistedWithClear(values []headerblock.Value, names []string, clearValues bool) http.Header {
 	allowed := make(map[string]bool, len(names))
 	for _, name := range names {
 		if lowered := strings.ToLower(strings.TrimSpace(name)); lowered != "" {
@@ -119,7 +168,9 @@ func selectAllowlisted(values []headerblock.Value, names []string) http.Header {
 			selected = append(selected, value)
 			continue
 		}
-		clear(value.Value)
+		if clearValues {
+			clear(value.Value)
+		}
 	}
 	if len(selected) == 0 {
 		return nil
@@ -137,7 +188,9 @@ func selectAllowlisted(values []headerblock.Value, names []string) http.Header {
 	headers := make(http.Header, len(selected))
 	for _, value := range selected {
 		headers.Add(value.Name, string(value.Value))
-		clear(value.Value)
+		if clearValues {
+			clear(value.Value)
+		}
 	}
 	return headers
 }
@@ -156,9 +209,9 @@ func (worker *Worker) loadBody(ctx context.Context, auditID, stageName string) (
 	}
 
 	source := BodySource{Present: true, Complete: true}
-	if stage.CaptureVersion == storage.CaptureVersion2 {
-		// Version 2 stores the chosen values on the stage row (C.6); the
-		// header block is not opened for them.
+	if stage.CaptureVersion >= storage.CaptureVersion2 {
+		// Versions 2 and 3 store the chosen values outside the sealed header
+		// block (stage row in v2, meta_bin in v3), so headers are not opened.
 		if stage.ContentType != nil {
 			source.ContentType = *stage.ContentType
 		}
@@ -176,8 +229,8 @@ func (worker *Worker) loadBody(ctx context.Context, auditID, stageName string) (
 	return source, statusCode, err
 }
 
-// decodeBody completes a body source from the assembled raw bytes: it records
-// their completeness and code, then removes the HTTP content encoding.
+// decodeBody completes a body source from the freshly assembled raw bytes: it
+// records their completeness and code, then removes the HTTP content encoding.
 func decodeBody(source BodySource, raw []byte, complete bool, errorCode string, err error) (BodySource, error) {
 	source.Complete = complete
 	source.ErrorCode = errorCode
@@ -185,7 +238,7 @@ func decodeBody(source BodySource, raw []byte, complete bool, errorCode string, 
 		return source, err
 	}
 
-	decoded, decodeCode, decodeErr := decodeContent(raw, source.ContentEncoding)
+	decoded, decodeCode, decodeErr := decodeContentOwned(raw, source.ContentEncoding)
 	source.Data = decoded
 	if decodeCode != "" {
 		source.Complete = false
@@ -195,6 +248,10 @@ func decodeBody(source BodySource, raw []byte, complete bool, errorCode string, 
 }
 
 func (worker *Worker) decryptContentHeaders(auditID, stageName string, headers []storage.HTTPHeader, source *BodySource) error {
+	return decryptContentHeadersWith(worker.cipher, auditID, stageName, headers, source)
+}
+
+func decryptContentHeadersWith(cipher security.Cipher, auditID, stageName string, headers []storage.HTTPHeader, source *BodySource) error {
 	for _, header := range headers {
 		lowerName := strings.ToLower(header.Name)
 		if header.Kind != storage.HeaderKindHeader || (lowerName != "content-type" && lowerName != "content-encoding") {
@@ -204,7 +261,7 @@ func (worker *Worker) decryptContentHeaders(auditID, stageName string, headers [
 		if err != nil {
 			return fmt.Errorf("parser: header AAD: %w", err)
 		}
-		plaintext, err := worker.cipher.Decrypt(aad, header.ValueEnc)
+		plaintext, err := cipher.Decrypt(aad, header.ValueEnc)
 		if err != nil {
 			return fmt.Errorf("parser: decrypt content header: %w", err)
 		}
@@ -369,13 +426,27 @@ func (source storedChunks) plaintext(entry assembledChunk) ([]byte, error) {
 }
 
 func decodeContent(raw []byte, contentEncoding string) ([]byte, string, error) {
+	return decodeContentWithCopy(raw, contentEncoding, true)
+}
+
+func decodeContentOwned(raw []byte, contentEncoding string) ([]byte, string, error) {
+	return decodeContentWithCopy(raw, contentEncoding, false)
+}
+
+func decodeContentWithCopy(raw []byte, contentEncoding string, copyIdentity bool) ([]byte, string, error) {
 	encoding := strings.ToLower(strings.TrimSpace(contentEncoding))
 	switch encoding {
 	case "", "identity":
 		if len(raw) > MaxDecodedBodyBytes {
-			return append([]byte(nil), raw[:MaxDecodedBodyBytes]...), "body_too_large", errors.New("parser: decoded body exceeds limit")
+			if copyIdentity {
+				return append([]byte(nil), raw[:MaxDecodedBodyBytes]...), "body_too_large", errors.New("parser: decoded body exceeds limit")
+			}
+			return raw[:MaxDecodedBodyBytes:MaxDecodedBodyBytes], "body_too_large", errors.New("parser: decoded body exceeds limit")
 		}
-		return append([]byte(nil), raw...), "", nil
+		if copyIdentity {
+			return append([]byte(nil), raw...), "", nil
+		}
+		return raw, "", nil
 	case "gzip":
 		reader, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {

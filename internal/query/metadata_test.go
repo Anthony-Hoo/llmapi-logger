@@ -134,7 +134,7 @@ func TestGetMetadataSurvivesADamagedTurnGraph(t *testing.T) {
 		ResponseItems:    []auditmodel.Item{{Slot: auditmodel.SlotChoice, Kind: "assistant_message", Value: responseMessage}},
 		RequestOriginal:  map[string]any{"model": "model-example", "messages": []any{requestMessage}},
 		ResponseOriginal: map[string]any{"id": "response-example", "choices": []any{map[string]any{"message": responseMessage}}},
-		ResponseID:       "response-example", CreatedAtNS: 5,
+		ResponseID:       "response-example", CreatedAtNS: 5, UseLegacyGZIP: true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)

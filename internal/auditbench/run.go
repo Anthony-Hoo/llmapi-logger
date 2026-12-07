@@ -28,6 +28,7 @@ import (
 	"llmapi-logger/internal/app"
 	"llmapi-logger/internal/audit"
 	"llmapi-logger/internal/audit/staging"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/insights"
 	"llmapi-logger/internal/protofixture"
@@ -786,22 +787,32 @@ func (bench *bench) drain(ctx context.Context, served int64, options runOptions)
 	var state drainState
 	stable := 0
 	var previous [3]int64
+	var hasInflight bool
+	_ = bench.stats.inTx(ctx, true, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT to_regclass('audit_inflight') IS NOT NULL`).Scan(&hasInflight)
+	})
+	inflightExpr := "0::bigint"
+	if hasInflight {
+		inflightExpr = "(SELECT count(*) FROM audit_inflight)"
+	}
 	for {
-		var total, open, callerPending int64
+		var total, open, inflight, callerPending int64
 		err := bench.stats.inTx(ctx, true, func(tx pgx.Tx) error {
 			bench.stats.drainPolls++
 			return tx.QueryRow(ctx, `
 SELECT count(*),
        count(*) FILTER (WHERE ended_at_ns IS NULL OR parse_status IN ('pending', 'processing')),
+       `+inflightExpr+`,
        count(*) FILTER (WHERE caller_status = 'pending'),
        (SELECT count(*) FROM audit_records AS ar LEFT JOIN audit_analysis AS aa ON aa.audit_id = ar.audit_id
          WHERE ar.ended_at_ns IS NOT NULL AND ar.parse_status IN ('ok', 'partial')
            AND (aa.audit_id IS NULL OR aa.analysis_version < $1)),
        (SELECT count(*) FROM audit_analysis AS aa LEFT JOIN audit_project_identity AS pi ON pi.audit_id = aa.audit_id
          WHERE pi.audit_id IS NULL OR pi.identity_version < $2)
-FROM audit_records`, insights.AnalysisVersion, insights.ProjectIdentityVersion).Scan(&total, &open, &callerPending, &state.analysis, &state.identity)
+FROM audit_records`, insights.AnalysisVersion, insights.ProjectIdentityVersion).Scan(&total, &open, &inflight, &callerPending, &state.analysis, &state.identity)
 		})
 		if err == nil {
+			open += inflight
 			state.open = open
 			if !options.workload.CallerLookups {
 				callerPending = 0
@@ -1037,9 +1048,40 @@ func (bench *bench) summarizeDatabase(ctx context.Context, final snapshot, recor
 				rows.Close()
 				return err
 			}
-			audits.ByRetention[state] = count
+			audits.ByRetention[state] += count
 		}
 		rows.Close()
+		if _, hasCaptureBlocks := final.tables["audit_capture_blocks"]; hasCaptureBlocks {
+			cbRows, err := tx.Query(ctx, `
+SELECT a.audit_id, a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id`)
+			if err != nil {
+				return err
+			}
+			for cbRows.Next() {
+				var auditID string
+				var startedAt int64
+				var metaBin []byte
+				if err := cbRows.Scan(&auditID, &startedAt, &metaBin); err != nil {
+					cbRows.Close()
+					return err
+				}
+				meta, err := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+				if err != nil {
+					continue
+				}
+				for _, body := range meta.Bodies {
+					if body.RetentionState != "" {
+						audits.ByRetention[body.RetentionState]++
+					}
+				}
+			}
+			cbRows.Close()
+			if err := cbRows.Err(); err != nil {
+				return err
+			}
+		}
 		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM turns), (SELECT count(*) FROM conversations)`).Scan(&audits.Turns, &audits.Conversations); err != nil {
 			return err
 		}

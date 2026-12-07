@@ -61,6 +61,7 @@ type Linker struct {
 	fp    Fingerprinter
 	codec DetailCodec
 	vocab *Vocabulary
+	cache LinkCache
 }
 
 // NewLinker validates its collaborators. A nil vocab means the built-in one.
@@ -72,6 +73,13 @@ func NewLinker(store LinkStore, fp Fingerprinter, codec DetailCodec, vocab *Voca
 		vocab = defaultVocabulary()
 	}
 	return &Linker{store: store, fp: fp, codec: codec, vocab: vocab}, nil
+}
+
+// SetCache installs an optional zero-plaintext in-memory LinkCache.
+func (linker *Linker) SetCache(cache LinkCache) {
+	if linker != nil {
+		linker.cache = cache
+	}
 }
 
 // LinkInput is everything the linker needs about one audit.
@@ -109,12 +117,23 @@ type LinkInput struct {
 //  6. agent_root_fpr: the explicit root header; else the parent's stored root;
 //     else the parent tag; else the node tag.
 func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisRow, error) {
+	row, _, err := linker.linkWithStep(ctx, in)
+	return row, err
+}
+
+// LinkWithCacheStep is Link plus a zero-plaintext CachedStep that callers may
+// pass to LinkCache.RecordSessionStep only after SaveAnalysis commits.
+func (linker *Linker) LinkWithCacheStep(ctx context.Context, in LinkInput) (storage.AnalysisRow, *CachedStep, error) {
+	return linker.linkWithStep(ctx, in)
+}
+
+func (linker *Linker) linkWithStep(ctx context.Context, in LinkInput) (storage.AnalysisRow, *CachedStep, error) {
 	if linker == nil {
-		return storage.AnalysisRow{}, errors.New("insights: nil linker")
+		return storage.AnalysisRow{}, nil, errors.New("insights: nil linker")
 	}
 	analysis, identity, meta := in.Analysis, in.Identity, in.Meta
 	if meta.AuditID == "" {
-		return storage.AnalysisRow{}, errors.New("insights: link input without audit id")
+		return storage.AnalysisRow{}, nil, errors.New("insights: link input without audit id")
 	}
 	client := firstNonEmpty(identity.Client, ClientUnknown)
 	identity.Client = client
@@ -159,16 +178,24 @@ func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisR
 	first := true
 	var prev *storage.AnalysisLinkCandidate
 	var prevDetail *Detail
+	var prevCached *CachedStep
 	if sessionID != "" && keyed {
-		earlier, err := linker.store.HasEarlierAnalysisStep(ctx, sessionID, meta.APIKeyFPR, meta.StartedAtNS, meta.AuditID)
-		if err != nil {
-			return storage.AnalysisRow{}, err
-		}
-		first = !earlier
-		if earlier {
-			prev, prevDetail, err = linker.choosePrev(ctx, sessionID, sessionLink, meta, analysis.Detail.ItemFPRs)
+		if chosen := linker.choosePrevFromCache(sessionID, sessionLink, meta, analysis.Detail.ItemFPRs); chosen != nil {
+			first = false
+			cand := chosen.Candidate
+			prev = &cand
+			prevCached = chosen
+		} else {
+			earlier, err := linker.store.HasEarlierAnalysisStep(ctx, sessionID, meta.APIKeyFPR, meta.StartedAtNS, meta.AuditID)
 			if err != nil {
-				return storage.AnalysisRow{}, err
+				return storage.AnalysisRow{}, nil, err
+			}
+			first = !earlier
+			if earlier {
+				prev, prevDetail, err = linker.choosePrev(ctx, sessionID, sessionLink, meta, analysis.Detail.ItemFPRs)
+				if err != nil {
+					return storage.AnalysisRow{}, nil, err
+				}
 			}
 		}
 	}
@@ -218,7 +245,11 @@ func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisR
 	}
 	if prev != nil {
 		row.PrevAuditID = optionalText(prev.AuditID)
-		row.EventFlags, row.AppendedItems, row.RemovedItems = diffEvents(analysis, prev, prevDetail)
+		if prevCached != nil {
+			row.EventFlags, row.AppendedItems, row.RemovedItems = diffEventsCached(analysis, prev, prevCached.ItemFPRs, prevCached.ItemMeta)
+		} else {
+			row.EventFlags, row.AppendedItems, row.RemovedItems = diffEvents(analysis, prev, prevDetail)
+		}
 		if auxiliaryRole(identity.Role) {
 			// Compaction, title and review requests rebuild their context on
 			// purpose; their diffs are not events of the main conversation.
@@ -242,7 +273,7 @@ func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisR
 	} else if identity.ParentID == "" && first && !auxiliaryRole(identity.Role) && linker.contentMatchApplies(identity) {
 		match, confidence, err := linker.matchParent(ctx, meta, in.OpeningHints)
 		if err != nil {
-			return storage.AnalysisRow{}, err
+			return storage.AnalysisRow{}, nil, err
 		}
 		if match != nil {
 			parentFPR = match.AgentNodeFPR
@@ -272,12 +303,16 @@ func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisR
 	case parentFPR != nil:
 		rootFPR = parentFPR
 		if keyed {
-			stored, err := linker.store.LatestAgentRootFPR(ctx, parentFPR, meta.APIKeyFPR, meta.AuditID)
-			if err != nil {
-				return storage.AnalysisRow{}, err
-			}
-			if len(stored) != 0 {
-				rootFPR = stored
+			if cachedRoot, ok := linker.cachedAgentRoot(meta.APIKeyFPR, parentFPR); ok {
+				rootFPR = cachedRoot
+			} else {
+				stored, err := linker.store.LatestAgentRootFPR(ctx, parentFPR, meta.APIKeyFPR, meta.AuditID)
+				if err != nil {
+					return storage.AnalysisRow{}, nil, err
+				}
+				if len(stored) != 0 {
+					rootFPR = stored
+				}
 			}
 		}
 	default:
@@ -298,20 +333,90 @@ func (linker *Linker) Link(ctx context.Context, in LinkInput) (storage.AnalysisR
 
 	detail := analysis.Detail
 	detail.Agent = identity
+	var chain PrevDetailChain
 	if codec, ok := linker.codec.(CipherDetailCodec); ok {
+		var prevChain *PrevDetailChain
+		if prevCached != nil && len(prevCached.Chain.Root) == storage.AnalysisFingerprintSize {
+			prevChain = &prevCached.Chain
+		}
+		var knownFn func([]byte) bool
+		if linker.cache != nil {
+			knownFn = linker.cache.HasDetailObject
+		}
 		var err error
-		row.DetailEnc, row.DetailRoot, row.DetailObjects, err = codec.SealDetailRow(ctx, meta.AuditID, detail)
+		row.DetailEnc, row.DetailRoot, row.DetailObjects, chain, err = codec.SealDetailRowWithPrev(ctx, meta.AuditID, detail, prevChain, knownFn)
 		if err != nil {
-			return storage.AnalysisRow{}, err
+			return storage.AnalysisRow{}, nil, err
 		}
 	} else {
 		sealed, err := linker.codec.SealDetail(meta.AuditID, detail)
 		if err != nil {
-			return storage.AnalysisRow{}, err
+			return storage.AnalysisRow{}, nil, err
 		}
 		row.DetailEnc = sealed
 	}
-	return row, nil
+
+	var step *CachedStep
+	if sessionID != "" && keyed && !auxiliaryRole(identity.Role) {
+		step = &CachedStep{
+			Candidate: storage.AnalysisLinkCandidate{
+				AuditID:             meta.AuditID,
+				AnalysisVersion:     row.AnalysisVersion,
+				StartedAtNS:         meta.StartedAtNS,
+				Model:               row.Model,
+				SystemFPR:           row.SystemFPR,
+				ToolsFPR:            row.ToolsFPR,
+				EstimateTotal:       analysis.Estimate.Sum(),
+				AgentParentFPR:      row.AgentParentFPR,
+				AgentRootFPR:        row.AgentRootFPR,
+				AgentLinkSource:     row.AgentLinkSource,
+				AgentLinkConfidence: row.AgentLinkConfidence,
+			},
+			ItemFPRs: analysis.Detail.ItemFPRs,
+			ItemMeta: buildCachedItemMeta(analysis.Detail.Items),
+			Chain:    chain,
+		}
+	}
+	return row, step, nil
+}
+
+func (linker *Linker) choosePrevFromCache(sessionID, sessionLink string, meta storage.AnalysisAuditMeta, itemFPRs []string) *CachedStep {
+	if linker.cache == nil {
+		return nil
+	}
+	steps, ok := linker.cache.GetSessionSteps(meta.APIKeyFPR, sessionID)
+	if !ok || len(steps) == 0 {
+		return nil
+	}
+	// Filter to strictly earlier steps, keeping newest-first order.
+	var earlier []CachedStep
+	for _, s := range steps {
+		if stepEarlierThanAudit(s.Candidate, meta.StartedAtNS, meta.AuditID) {
+			earlier = append(earlier, s)
+		}
+	}
+	if len(earlier) == 0 {
+		return nil
+	}
+	if sessionLink != SessionLinkExplicit && sessionLink != SessionLinkInferred {
+		chosen := earlier[0]
+		return &chosen
+	}
+	best, bestPrefix := 0, -1
+	for i := range earlier {
+		if prefix := commonPrefix(itemFPRs, earlier[i].ItemFPRs); prefix > bestPrefix {
+			best, bestPrefix = i, prefix
+		}
+	}
+	chosen := earlier[best]
+	return &chosen
+}
+
+func (linker *Linker) cachedAgentRoot(apiKeyFPR, nodeFPR []byte) ([]byte, bool) {
+	if linker.cache == nil {
+		return nil, false
+	}
+	return linker.cache.GetAgentRootFPR(apiKeyFPR, nodeFPR)
 }
 
 // choosePrev picks the previous step and opens its detail once. A detail that
@@ -353,6 +458,13 @@ func (linker *Linker) choosePrev(ctx context.Context, sessionID, sessionLink str
 
 // diffEvents compares this step with its previous step (doc section 5.4).
 func diffEvents(analysis Analysis, prev *storage.AnalysisLinkCandidate, prevDetail *Detail) (int, *int, *int) {
+	if prevDetail == nil {
+		return diffEventsCached(analysis, prev, nil, nil)
+	}
+	return diffEventsCached(analysis, prev, prevDetail.ItemFPRs, buildCachedItemMeta(prevDetail.Items))
+}
+
+func diffEventsCached(analysis Analysis, prev *storage.AnalysisLinkCandidate, prevItemFPRs []string, prevItemMeta []CachedItemMeta) (int, *int, *int) {
 	flags := 0
 	if prev.Model != nil && *prev.Model != "" && analysis.Model != "" && *prev.Model != analysis.Model {
 		flags |= EventModelSwitch
@@ -365,13 +477,13 @@ func diffEvents(analysis Analysis, prev *storage.AnalysisLinkCandidate, prevDeta
 	if !bytes.Equal(prev.ToolsFPR, analysis.ToolsFPR) {
 		flags |= EventToolsChanged
 	}
-	if prevDetail == nil {
+	if prevItemFPRs == nil && prevItemMeta == nil {
 		return flags, nil, nil
 	}
 	current := analysis.Detail
-	prefix := commonPrefix(current.ItemFPRs, prevDetail.ItemFPRs)
+	prefix := commonPrefix(current.ItemFPRs, prevItemFPRs)
 	appended := len(current.ItemFPRs) - prefix
-	removed := len(prevDetail.ItemFPRs) - prefix
+	removed := len(prevItemFPRs) - prefix
 
 	estimate := analysis.Estimate.Sum()
 	compaction := removed > 0 && prev.EstimateTotal >= compactionMinPrevEstimate &&
@@ -381,11 +493,11 @@ func diffEvents(analysis Analysis, prev *storage.AnalysisLinkCandidate, prevDeta
 	} else if removed > 0 {
 		// Items, unlike ItemFPRs, may be capped; only compare indexes both
 		// sides still describe.
-		for index := prefix; index < len(prevDetail.ItemFPRs); index++ {
-			if index >= len(prevDetail.Items) || index >= len(current.Items) {
+		for index := prefix; index < len(prevItemFPRs); index++ {
+			if index >= len(prevItemMeta) || index >= len(current.Items) {
 				break
 			}
-			if prevDetail.Items[index].Category == CategoryToolResult && current.Items[index].Tokens < prevDetail.Items[index].Tokens {
+			if prevItemMeta[index].Category == CategoryToolResult && current.Items[index].Tokens < prevItemMeta[index].Tokens {
 				flags |= EventPrune
 				break
 			}

@@ -205,3 +205,18 @@ func TestSampleOrderIgnoresRunSpecificRequestIDs(t *testing.T) {
 		t.Fatalf("second run order = %v, want %v", got, want)
 	}
 }
+
+func TestBuildPow2BucketsMatchesSQL(t *testing.T) {
+	t.Parallel()
+	buckets := buildPow2Buckets([]int64{1, 2, 3, 4, 7, 8, 15, 16})
+	want := []Bucket{
+		{Low: 1, High: 1, Count: 1, Sum: 1},
+		{Low: 2, High: 3, Count: 2, Sum: 5},
+		{Low: 4, High: 7, Count: 2, Sum: 11},
+		{Low: 8, High: 15, Count: 2, Sum: 23},
+		{Low: 16, High: 31, Count: 1, Sum: 16},
+	}
+	if !slices.Equal(buckets, want) {
+		t.Fatalf("buckets = %+v, want %+v", buckets, want)
+	}
+}

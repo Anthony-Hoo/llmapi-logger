@@ -46,7 +46,9 @@ ORDER BY sequence`, auditID)
 	for _, event := range events {
 		present[event.EventType] = true
 	}
-	if !present[integrityCaptureFinalized] || hasTurn && !present[integritySemanticCompacted] {
+	hasCapture := present[integrityCaptureFinalized] || present[integrityAuditFinalized]
+	hasSemantic := present[integritySemanticCompacted] || present[integrityAuditFinalized]
+	if !hasCapture || hasTurn && !hasSemantic {
 		return nil, snapshot.memberFailure(auditID, ArchiveReasonEventMissing, nil)
 	}
 	for _, event := range events {

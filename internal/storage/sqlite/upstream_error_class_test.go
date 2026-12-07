@@ -207,7 +207,7 @@ func TestUpstreamErrorClassStaysOutsideTheEvidenceChain(t *testing.T) {
 		RequestEnvelope: map[string]any{"model": "model-example"}, ResponseEnvelope: nil,
 		RequestItems:     []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: message}},
 		RequestOriginal:  map[string]any{"model": "model-example", "messages": []any{message}},
-		ResponseOriginal: nil, CreatedAtNS: 3,
+		ResponseOriginal: nil, CreatedAtNS: 3, UseLegacyGZIP: true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)

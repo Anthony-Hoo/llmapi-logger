@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"llmapi-logger/internal/captureblock"
 )
 
 const maxParserReadLimit = 1000
@@ -133,7 +135,49 @@ WHERE s.audit_id = $1 AND s.stage = $2`, auditID, stageName).Scan(
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ParserStage{}, sql.ErrNoRows
+			// Fallback for capture version 3 audits stored in audit_capture_blocks.
+			var startedAt int64
+			var metaBin []byte
+			v3Err := transaction.QueryRowContext(ctx, `
+SELECT a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id
+WHERE a.audit_id = $1 AND a.capture_version = 3`, auditID).Scan(&startedAt, &metaBin)
+			if errors.Is(v3Err, sql.ErrNoRows) {
+				return ParserStage{}, sql.ErrNoRows
+			}
+			if v3Err != nil {
+				return ParserStage{}, fmt.Errorf("postgres: load v3 parser stage: %w", v3Err)
+			}
+			meta, decErr := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+			if decErr != nil {
+				return ParserStage{}, fmt.Errorf("postgres: decode v3 parser stage: %w", decErr)
+			}
+			foundStage := false
+			for _, st := range meta.Stages {
+				if st.Stage == stageName {
+					result.Stage = st.ToHTTPStage(auditID)
+					result.CaptureVersion = CaptureVersion3
+					result.ContentType = cloneString(st.ContentType)
+					result.ContentEncoding = cloneString(st.ContentEncoding)
+					foundStage = true
+					break
+				}
+			}
+			if !foundStage {
+				return ParserStage{}, sql.ErrNoRows
+			}
+			for _, b := range meta.Bodies {
+				if b.Stage == stageName {
+					bodyCopy := cloneBodyStream(b)
+					result.Body = &bodyCopy
+					break
+				}
+			}
+			if err := transaction.Commit(); err != nil {
+				return ParserStage{}, fmt.Errorf("postgres: commit v3 parser stage read: %w", err)
+			}
+			return result, nil
 		}
 		return ParserStage{}, fmt.Errorf("postgres: load parser stage: %w", err)
 	}
@@ -322,8 +366,9 @@ func (store *Store) LoadParserHeaderSource(ctx context.Context, auditID string, 
 	}
 	defer transaction.Rollback()
 	var source HeaderSource
+	var startedAtNS int64
 	var captureStatus, forwardStatus string
-	if err := transaction.QueryRowContext(ctx, `SELECT capture_version, capture_status, forward_status FROM audit_records WHERE audit_id = $1`, auditID).Scan(&source.CaptureVersion, &captureStatus, &forwardStatus); err != nil {
+	if err := transaction.QueryRowContext(ctx, `SELECT capture_version, started_at_ns, capture_status, forward_status FROM audit_records WHERE audit_id = $1`, auditID).Scan(&source.CaptureVersion, &startedAtNS, &captureStatus, &forwardStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return HeaderSource{}, sql.ErrNoRows
 		}
@@ -331,7 +376,8 @@ func (store *Store) LoadParserHeaderSource(ctx context.Context, auditID string, 
 	}
 	source.CaptureFailed = captureStatus == CaptureFailed
 	source.Interrupted = forwardStatus == ForwardInterrupted
-	if source.CaptureVersion == CaptureVersion2 {
+	switch source.CaptureVersion {
+	case CaptureVersion2:
 		if source.Block, err = readHeaderBlockEvidence(ctx, transaction, auditID); err != nil {
 			return HeaderSource{}, err
 		}
@@ -343,11 +389,27 @@ func (store *Store) LoadParserHeaderSource(ctx context.Context, auditID string, 
 		for _, stage := range stages {
 			source.StageSet = append(source.StageSet, stage.Stage)
 		}
+	case CaptureVersion3:
+		block, err := readCaptureBlock(ctx, transaction, auditID)
+		if err != nil {
+			return HeaderSource{}, err
+		}
+		source.CaptureBlock = block
+		if block != nil && len(block.MetaBin) > 0 {
+			meta, err := captureblock.DecodeMeta(auditID, startedAtNS, block.MetaBin)
+			if err != nil {
+				return HeaderSource{}, fmt.Errorf("postgres: decode v3 capture meta: %w", err)
+			}
+			source.StageSet = make([]string, 0, len(meta.Stages))
+			for _, stage := range meta.Stages {
+				source.StageSet = append(source.StageSet, stage.Stage)
+			}
+		}
 	}
 	if err := transaction.Commit(); err != nil {
 		return HeaderSource{}, fmt.Errorf("postgres: commit parser header read: %w", err)
 	}
-	if source.CaptureVersion != CaptureVersion2 {
+	if source.CaptureVersion == CaptureVersion1 {
 		rows, err := store.LoadParserRequestHeaders(ctx, auditID, names)
 		if err != nil {
 			return HeaderSource{}, err
@@ -378,7 +440,40 @@ func (store *Store) ReadParserChunks(ctx context.Context, auditID, stageName str
 
 	var sourceStage string
 	if err := transaction.QueryRowContext(ctx, `SELECT source_stage FROM body_streams WHERE audit_id = $1 AND stage = $2`, auditID, stageName).Scan(&sourceStage); err != nil {
-		return nil, fmt.Errorf("postgres: resolve parser chunk source: %w", err)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("postgres: resolve parser chunk source: %w", err)
+		}
+		var captureVersion int
+		var startedAtNS int64
+		var metaBin []byte
+		if v3Err := transaction.QueryRowContext(ctx, `
+SELECT a.capture_version, a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id
+WHERE a.audit_id = $1`, auditID).Scan(&captureVersion, &startedAtNS, &metaBin); v3Err != nil {
+			return nil, fmt.Errorf("postgres: resolve parser chunk source: %w", err)
+		}
+		if captureVersion != CaptureVersion3 {
+			return nil, fmt.Errorf("postgres: resolve parser chunk source: %w", err)
+		}
+		meta, decErr := captureblock.DecodeMeta(auditID, startedAtNS, metaBin)
+		if decErr != nil {
+			return nil, fmt.Errorf("postgres: decode v3 capture meta for chunks: %w", decErr)
+		}
+		found := false
+		for _, body := range meta.Bodies {
+			if body.Stage == stageName {
+				sourceStage = body.SourceStage
+				if sourceStage == "" {
+					sourceStage = body.Stage
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("postgres: resolve parser chunk source: %w", sql.ErrNoRows)
+		}
 	}
 	rows, err := transaction.QueryContext(ctx, `
 SELECT audit_id, stage, seq, "offset", plaintext_length, encoded_length,

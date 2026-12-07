@@ -66,25 +66,19 @@ func stageCode(stage string) (byte, bool) {
 }
 
 func compressionCode(compression string) (byte, bool) {
-	switch compression {
-	case bodycodec.CompressionNone:
-		return 0, true
-	case bodycodec.CompressionGZIP:
-		return 1, true
-	default:
+	code, err := bodycodec.CompressionCode(compression)
+	if err != nil || code < 0 || code > 255 {
 		return 0, false
 	}
+	return byte(code), true
 }
 
 func compressionName(code byte) (string, bool) {
-	switch code {
-	case 0:
-		return bodycodec.CompressionNone, true
-	case 1:
-		return bodycodec.CompressionGZIP, true
-	default:
+	name, err := bodycodec.CompressionName(int16(code))
+	if err != nil {
 		return "", false
 	}
+	return name, true
 }
 
 // encodeHeader returns the file header for one audit.

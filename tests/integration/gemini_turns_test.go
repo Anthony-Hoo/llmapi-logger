@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
+	"llmapi-logger/internal/storage"
 )
 
 // A verified Gemini audit is stored as a content-addressed turn, JSON and
@@ -107,12 +109,40 @@ SELECT
     (SELECT COUNT(*) FROM content_objects WHERE kind = 'model_content'),
     (SELECT COUNT(*) FROM content_objects WHERE kind = 'user_content'),
 
-    (SELECT MAX(octet_length(parsed_json_enc)) FROM parsed_results WHERE audit_id IN ($1, $2)),
+    COALESCE((SELECT MAX(octet_length(parsed_json_enc)) FROM parsed_results WHERE audit_id IN ($1, $2)), 0),
     (SELECT parse_status FROM audit_records WHERE audit_id = $3),
     (SELECT response_layout FROM turns WHERE audit_id = $3)
 `, auditIDs[0], auditIDs[1], auditIDs[2]).Scan(&turns, &linked, &released, &truncatedRetained, &truncatedReleased, &modelObjects, &userObjects,
 		&largestParsedJSON, &truncatedStatus, &truncatedResponseLayout); err != nil {
 		t.Fatal(err)
+	}
+	if released == 0 && truncatedRetained == 0 && truncatedReleased == 0 {
+		for idx, aid := range auditIDs[:3] {
+			var started int64
+			var metaBin []byte
+			if err := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, aid).Scan(&started, &metaBin); err != nil {
+				t.Fatal(err)
+			}
+			meta, err := captureblock.DecodeMeta(aid, started, metaBin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range meta.Bodies {
+				if idx < 2 {
+					if b.RetentionState == storage.RetentionMetadata {
+						released++
+					}
+				} else {
+					if b.Stage == storage.StageResponseReceived || b.Stage == storage.StageResponseSent {
+						if b.RetentionState == storage.RetentionFull {
+							truncatedRetained++
+						}
+					} else if b.RetentionState == storage.RetentionMetadata {
+						truncatedReleased++
+					}
+				}
+			}
+		}
 	}
 	// The stream without a finish reason is not verified as a response: it
 	// gets a turn that carries only the request, keeps its response raw and

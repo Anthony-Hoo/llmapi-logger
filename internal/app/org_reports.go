@@ -36,6 +36,7 @@ type orgAssembly struct {
 	configuration config.Config
 	logger        *slog.Logger
 	store         runtimeStore
+	batcher       *derivedBatcher
 	cipher        security.Cipher
 	vocabulary    *insights.Vocabulary
 	fingerprints  *security.AnalysisFingerprinter
@@ -66,7 +67,7 @@ func assembleOrgReports(assembly orgAssembly) (*orgreport.Service, error) {
 	if !ok || assembly.cipher == nil || assembly.fingerprints == nil || assembly.vocabulary == nil {
 		return nil, errors.New("org reports need the PostgreSQL store, the audit key and insights")
 	}
-	runner, err := insights.NewProjectRunner(store, assembly.cipher, assembly.vocabulary, assembly.fingerprints)
+	runner, err := insights.NewProjectRunner(wrapProjectStore(store, assembly.batcher), assembly.cipher, assembly.vocabulary, assembly.fingerprints)
 	if err != nil {
 		return nil, err
 	}

@@ -164,3 +164,81 @@ func (store *fakeCallerStore) RetryCallerLookup(_ context.Context, retry sqlite.
 	store.retries = append(store.retries, retry)
 	return nil
 }
+
+type fakeBatchCallerStore struct {
+	fakeCallerStore
+	batches  [][]sqlite.TokenLink
+	batchErr error
+}
+
+func (store *fakeBatchCallerStore) UpsertTokenLinkBatch(_ context.Context, links []sqlite.TokenLink) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.batchErr != nil {
+		return store.batchErr
+	}
+	cp := append([]sqlite.TokenLink(nil), links...)
+	store.batches = append(store.batches, cp)
+	return nil
+}
+
+func TestCallerWorkerBatchesTokenLinksAndFallsBackOnError(t *testing.T) {
+	t.Run("single_batch_upsert", func(t *testing.T) {
+		store := &fakeBatchCallerStore{
+			fakeCallerStore: fakeCallerStore{
+				pending: []sqlite.CallerLookup{
+					{AuditID: "a-1", RequestID: "req-1"},
+					{AuditID: "a-2", RequestID: "req-2"},
+					{AuditID: "a-3", RequestID: "req-3"},
+				},
+			},
+		}
+		lookup := &fakeIdentityLookup{results: []lookupResult{
+			{found: true, record: RequestLog{RequestID: "req-1", UserID: 1, Username: "u1", TokenID: 10, TokenName: "t1", Complete: true}},
+			{found: false},
+			{found: true, record: RequestLog{RequestID: "req-3", UserID: 3, Username: "u3", TokenID: 30, TokenName: "t3", Complete: true}},
+		}}
+		worker, err := NewWorker(store, lookup, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker.now = func() time.Time { return time.Unix(100, 0) }
+		worker.scan(context.Background())
+
+		if len(store.batches) != 1 || len(store.batches[0]) != 2 {
+			t.Fatalf("expected 1 batch of 2 links, got %+v", store.batches)
+		}
+		if len(store.links) != 0 {
+			t.Fatalf("expected 0 per-row upserts on batch success, got %d", len(store.links))
+		}
+		if len(store.retries) != 1 || store.retries[0].AuditID != "a-2" {
+			t.Fatalf("expected 1 retry for a-2, got %+v", store.retries)
+		}
+	})
+
+	t.Run("fallback_to_per_row_on_batch_error", func(t *testing.T) {
+		store := &fakeBatchCallerStore{
+			fakeCallerStore: fakeCallerStore{
+				pending: []sqlite.CallerLookup{
+					{AuditID: "a-1", RequestID: "req-1"},
+					{AuditID: "a-2", RequestID: "req-2"},
+				},
+			},
+			batchErr: errors.New("batch rejected"),
+		}
+		lookup := &fakeIdentityLookup{results: []lookupResult{
+			{found: true, record: RequestLog{RequestID: "req-1", UserID: 1, Username: "u1", TokenID: 10, TokenName: "t1", Complete: true}},
+			{found: true, record: RequestLog{RequestID: "req-2", UserID: 2, Username: "u2", TokenID: 20, TokenName: "t2", Complete: true}},
+		}}
+		worker, err := NewWorker(store, lookup, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker.now = func() time.Time { return time.Unix(100, 0) }
+		worker.scan(context.Background())
+
+		if len(store.links) != 2 {
+			t.Fatalf("expected 2 per-row fallback upserts, got %d", len(store.links))
+		}
+	})
+}

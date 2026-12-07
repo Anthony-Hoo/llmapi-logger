@@ -265,7 +265,17 @@ parser 只有在上述验证通过后才允许把 raw retention 从 pending 改�
 | integrity_events | HMAC 防篡改链 |
 | token_links/audit_gaps/user_agent_rules/content_policy_rules | 保持既有/独立职责 |
 
-retention 删除 audit/turn 引用后，在同一 writer 事务中删除已不可达 content object，再删除已不可达 binary object。任何 GC 都必须以外键和 NOT EXISTS 可达性检查为准，不能依赖可能失真的手工 ref_count。
+retention 删除 audit/turn 引用后，在同一 writer 事务中删除已不可达 content object，再删除已不可达 binary object。对 v1/v2 轮次仍以外键和 `NOT EXISTS` 可达性检查为准；PostgreSQL 存储版本 3 额外在事务内维护 `content_objects.v3_ref_count`（见 §12.1），两者结合判定真正不可达对象。
+
+### 12.1 存储版本 3 优化（PostgreSQL 迁移 009）
+
+PostgreSQL 迁移 009（schema 版本 9）在不改变内容寻址、重建哈希校验与语义模型的前提下，对轮次与内容存储引入五项空间与写入优化：
+
+- **紧凑二进制轮次引用（`turns.refs_bin`）**：`internal/auditmodel/refsbin.go`（格式版本 1）将一条轮次的全部 `turn_context_ops`（`retain`/`delete`/`insert`）与 `turn_response_items` 打包为单列 `BYTEA`（1 字节已知 slot 枚举码 + 原始 32 字节 `object_hash`/`semantic_hash`），替代原来的多行 `turn_context_ops`/`turn_response_items` 及其多份 B-tree 索引。查询、图回溯、完整性校验与冷归档对 `refs_bin IS NOT NULL` 的行直接解码；历史 v1/v2 行（`refs_bin IS NULL`）仍从旧子表读取。
+- **小响应 envelope 内联（`turns.response_envelope_{comp,len,enc}`）**：高基数、几乎不被复用的小响应 envelope（明文 `<= 8 KiB`）直接随轮次内联存储在 `turns` 上（沿用与 `content_objects` 相同的 `zstd_j1` 压缩、AES-GCM 与 `content_object` AAD），避免向 `content_objects` 写入一次性行和随机 32 字节主键索引；超过阈值或需要外部引用的 envelope 仍写入 `content_objects`。
+- **事务内 v3 引用计数（`content_objects.v3_ref_count`）**：写入带 `refs_bin` 的轮次时在同一事务内递增所引用外部内容对象的 `v3_ref_count`，删除轮次或改写 retention 检查点时按解码后的 `refs_bin` 递减；retention 与冷归档移除仅在 `v3_ref_count = 0` 且不存在任何 v1/v2 子表引用时回收对象，兼顾 O(1) GC 效率与旧行兼容性。
+- **逐工具定义去重（`*.tools.v2` 布局）**：OpenAI Chat/Responses、Anthropic Messages 与 Gemini GenerateContent 在请求包含 `tools[]` 数组时采用对应的 `.tools.v2` 布局（`openai.chat.request.messages.tools.v2`、`openai.responses.request.input_*.tools.v2`、`anthropic.messages.request.system_*.tools.v2`、`gemini.generate_content.request.system_*.tools.v2`），将 `tools[]` 从 request envelope 中抽离为独立有序的 `SlotTools` 内容对象，使包含数十个工具定义的会话与跨会话请求共享同一批工具对象，不再每轮在 envelope 内重复存储；旧布局全部保留在 `auditmodel` 布局表中原样重建。
+- **Zstd 字典压缩**：canonical JSON 内容对象默认使用 `zstd_j1`（公开合成 LLM JSON 字典），未压缩二进制对象使用自适应 `zstd`（模块 09 §4）；跨编码器/旧 `gzip` 对象按相同内容地址复用规则无缝共存。
 
 ## 13. 发布门禁
 

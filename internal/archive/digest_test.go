@@ -211,7 +211,11 @@ var digestMutators = map[string]func(*Record){
 	"turns.reconstruction_status": func(r *Record) { r.Turn.Row.ReconstructionStatus += "x" },
 	"turns.previous_response_id":  func(r *Record) { r.Turn.Row.PreviousResponseID = moreText(r.Turn.Row.PreviousResponseID) },
 	"turns.response_id":           func(r *Record) { r.Turn.Row.ResponseID = moreText(r.Turn.Row.ResponseID) },
-	"turns.created_at_ns":         func(r *Record) { r.Turn.Row.CreatedAtNS++ },
+	"turns.created_at_ns":          func(r *Record) { r.Turn.Row.CreatedAtNS++ },
+	"turns.refs_bin":               nil,
+	"turns.response_envelope_comp": nil,
+	"turns.response_envelope_len":  nil,
+	"turns.response_envelope_enc":  nil,
 
 	// The context operations are archived but not digested (Q6 甲): the
 	// digest covers the materialised refs, which these mutations leave alone.
@@ -243,6 +247,7 @@ var digestMutators = map[string]func(*Record){
 	"content_objects.encoded_length":   nil,
 	"content_objects.data_enc":         nil,
 	"content_objects.created_at_ns":    nil,
+	"content_objects.v3_ref_count":     nil,
 
 	"binary_objects.binary_hash":      func(r *Record) { r.Turn.Binaries[0].Hash = flipHash(r.Turn.Binaries[0].Hash) },
 	"binary_objects.media_type":       func(r *Record) { r.Turn.Binaries[0].MediaType += "x" },

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/conversation"
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/security"
@@ -199,7 +200,7 @@ func (service *Service) readUserAgent(ctx context.Context, row storage.AuditList
 			values = append(values, string(plaintext))
 			clear(plaintext)
 		}
-	case storage.CaptureVersion2:
+	case storage.CaptureVersion2, storage.CaptureVersion3:
 		opened, err := headerblock.OpenUserAgent(service.cipher, row.AuditID, row.UserAgentEnc)
 		if err != nil {
 			return nil, false, ErrIntegrity
@@ -380,22 +381,11 @@ func (service *Service) Get(ctx context.Context, auditID string, scope *Scope) (
 		return Detail{}, fmt.Errorf("query: get audit: %w", err)
 	}
 
-	requestURIAAD, err := security.AAD(auditID, "request_uri")
+	requestURI, headers, err := service.openRequestURIAndHeaders(auditID, storageDetail)
 	if err != nil {
-		return Detail{}, ErrIntegrity
-	}
-	requestURI, err := service.cipher.Decrypt(requestURIAAD, storageDetail.RequestURIEnc)
-	if err != nil {
-		return Detail{}, ErrIntegrity
+		return Detail{}, err
 	}
 	defer clear(requestURI)
-	// Both capture versions expand to the same flat list in the same order
-	// (headerblock.Expand), so the web view, the Agent API, its credential
-	// masking and the exports see no difference.
-	headers, err := headerblock.Expand(service.cipher, auditID, storageDetail.HeaderSource())
-	if err != nil {
-		return Detail{}, ErrIntegrity
-	}
 	defer func() {
 		for _, header := range headers {
 			clear(header.Value)
@@ -409,6 +399,57 @@ func (service *Service) Get(ctx context.Context, auditID string, scope *Scope) (
 		func() (parsedEnvelope, error) {
 			return openParsedEnvelope(service.cipher, auditID, storageDetail.ParsedResult)
 		}, turn)
+}
+
+func (service *Service) openRequestURIAndHeaders(auditID string, storageDetail storage.AuditQueryDetail) ([]byte, []headerblock.Value, error) {
+	if storageDetail.Audit.CaptureVersion == storage.CaptureVersion3 {
+		source := storageDetail.HeaderSource()
+		block := storageDetail.CaptureBlock
+		if block == nil {
+			if len(source.StageSet) == 0 {
+				return nil, nil, nil
+			}
+			return nil, nil, ErrIntegrity
+		}
+		if len(block.SealedEnc) == 0 {
+			if len(source.StageSet) == 0 || source.CaptureFailed || source.Interrupted {
+				return nil, nil, nil
+			}
+			return nil, nil, ErrIntegrity
+		}
+		requestURI, stages, err := captureblock.OpenHeadersAndURI(service.cipher, auditID, block.SealedComp, block.SealedLen, block.SealedEnc)
+		if err != nil {
+			return nil, nil, ErrIntegrity
+		}
+		if !source.CaptureFailed && !source.Interrupted {
+			if err := headerblock.CheckStageSet(stages, source.StageSet); err != nil {
+				clear(requestURI)
+				for _, h := range headerblock.Flatten(stages) {
+					clear(h.Value)
+				}
+				return nil, nil, ErrIntegrity
+			}
+		}
+		return requestURI, headerblock.Flatten(stages), nil
+	}
+
+	requestURIAAD, err := security.AAD(auditID, "request_uri")
+	if err != nil {
+		return nil, nil, ErrIntegrity
+	}
+	requestURI, err := service.cipher.Decrypt(requestURIAAD, storageDetail.RequestURIEnc)
+	if err != nil {
+		return nil, nil, ErrIntegrity
+	}
+	// Capture versions 1 and 2 expand to the same flat list in the same order
+	// (headerblock.Expand), so the web view, the Agent API, its credential
+	// masking and the exports see no difference.
+	headers, err := headerblock.Expand(service.cipher, auditID, storageDetail.HeaderSource())
+	if err != nil {
+		clear(requestURI)
+		return nil, nil, ErrIntegrity
+	}
+	return requestURI, headers, nil
 }
 
 // buildDetail is Get without decryption. row supplies the columns that are

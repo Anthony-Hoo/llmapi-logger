@@ -361,8 +361,8 @@ func seedForeignContent(t *testing.T, store *Store, cipher security.Cipher, obje
 		plaintext := openSeedContent(t, cipher, object)
 		compression := otherCompression(object.Compression)
 		if object.Kind == "reasoning" {
-			if object.Compression != auditmodel.CompressionGZIP {
-				t.Fatal("reasoning fixture must be gzip encoded")
+			if object.Compression == auditmodel.CompressionNone {
+				t.Fatal("reasoning fixture must be compressed")
 			}
 			compression = auditmodel.CompressionGZIP
 		}
@@ -409,11 +409,11 @@ func seedForeignBinaries(t *testing.T, store *Store, cipher security.Cipher, bin
 			t.Fatalf("open prepared binary object %x: %v", binary.Hash, err)
 		}
 		compression := otherCompression(binary.Compression)
-		if binary.Compression == auditmodel.CompressionGZIP {
+		if binary.Compression != auditmodel.CompressionNone {
 			compression = auditmodel.CompressionGZIP
 		}
 		encoded := foreignEncode(t, compression, plaintext)
-		if binary.Compression == auditmodel.CompressionGZIP {
+		if binary.Compression != auditmodel.CompressionNone {
 			if int64(len(encoded)) == binary.EncodedLength {
 				t.Fatal("foreign binary gzip must have a different encoded length")
 			}
@@ -473,7 +473,7 @@ func openSeedContent(t *testing.T, cipher security.Cipher, object auditmodel.Con
 const foreignSeedCreatedAtNS = 50
 
 func otherCompression(compression string) string {
-	if compression == auditmodel.CompressionGZIP {
+	if compression != auditmodel.CompressionNone {
 		return auditmodel.CompressionNone
 	}
 	return auditmodel.CompressionGZIP

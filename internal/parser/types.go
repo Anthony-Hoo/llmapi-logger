@@ -63,6 +63,14 @@ type Store interface {
 	SaveParsedAudit(context.Context, storage.ParsedAudit) error
 }
 
+// ObjectMetaStore is optionally implemented by stores with a trusted
+// single-writer metadata cache so PrepareWithMetaLookup can verify and reuse
+// already-stored content and binary objects without fetching or decrypting
+// their ciphertext.
+type ObjectMetaStore interface {
+	LookupAuditObjectMeta(ctx context.Context, contentHashes, binaryHashes [][]byte) (map[string]auditmodel.StoredContentMeta, map[string]auditmodel.StoredBinaryMeta, error)
+}
+
 // BodySource is one decoded request or response body. Complete reports that
 // all stored chunks and the HTTP content encoding were verified.
 type BodySource struct {
@@ -122,6 +130,10 @@ type Result struct {
 	// released stream response. A live parse leaves it empty: the analyzer
 	// reads the stop reason from the response body.
 	StopReason string
+	// Exchange carries decoded JSON and folded stream state from Parse to
+	// NormalizeAudit and downstream analyzers so large bodies and SSE streams
+	// are decoded once per audit. It is ephemeral in memory and never serialized.
+	Exchange *ParsedExchange
 }
 
 // IsUsable reports whether at least one trusted public field was extracted.

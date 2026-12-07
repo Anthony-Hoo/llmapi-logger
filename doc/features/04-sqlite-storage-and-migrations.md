@@ -187,7 +187,27 @@ PostgreSQL 的 `002_org_reports.sql` 和 `003_session_analysis.sql`（[模块 24
 - 归档运行怎样使用这些表（意向、定稿、水位、推迟、对账）见模块 26 §18 到 §20。
 - **写入**都是 writer 操作，各自独占一个事务（§5）；读取走只读连接池。导出快照另见 §6。
 - 与 002 到 007 一样只由运行时 `migrate()` 应用。SQLite 不加迁移：归档只在 PostgreSQL 上。
-- `latestSchemaVersion` 为 8。**旧版本遇到版本 8 的库会拒绝打开审计存储**，表现与上面相同。回滚步骤见 [PostgreSQL 运行与离线迁移](../deployment/postgresql-migration.md#回滚到-schema-版本-7)。
+- 迁移 009 之前 `latestSchemaVersion` 为 8；升级到迁移 009 后 `latestSchemaVersion` 为 9（§3.11）。**旧版本遇到版本 8/9 的库会拒绝打开审计存储**，表现与上面相同。回滚步骤见 [PostgreSQL 运行与离线迁移](../deployment/postgresql-migration.md#回滚到-schema-版本-7)。
+
+### 3.11 存储版本 3（PostgreSQL migration 009）
+
+`009_storage_v3.sql` 在不重写任何既有表、不破坏 v1/v2 证据与冷归档格式版本 1 的前提下，引入存储版本 3（schema 版本 9）：
+
+| 改动 | 内容 |
+| --- | --- |
+| `audit_records` | `capture_version` 约束放宽为 `IN (1, 2, 3)`；允许 v3 行 `request_uri_enc IS NULL`（Request-URI 随 Header 块一起密封在 `audit_capture_blocks.sealed_enc` 中），新增 `audit_records_request_uri_version_check` 保证 v1/v2 仍非空 |
+| `audit_inflight`（新表） | v3 独立在途准入表（`audit_id`、`started_at_ns`、`payload_bin`），让 `audit_records` 在 v3 上写一次即不可变，消除终结与解析阶段对 `audit_records` 的多次 `UPDATE` 与死元组 |
+| `audit_capture_blocks`（新表） | 每条 v3 audit 一行（`meta_bin`、`sealed_comp`/`sealed_len`/`sealed_enc`、`timeline_comp`/`timeline_len`/`timeline_enc`），替代 4 行 `http_stages` + 4 行 `body_streams` + `http_header_blocks` + `stream_timelines`，外键 `ON DELETE CASCADE` 至 `audit_records` |
+| `turns` 扩展列 | 新增 `refs_bin BYTEA`（打包 `turn_context_ops` 与 `turn_response_items`，模块 18 §12.1）与可选内联响应 envelope 列 `response_envelope_comp`/`response_envelope_len`/`response_envelope_enc`（`<= 8 KiB` 时免写 `content_objects` 行）；移除 `turns_response_envelope_hash_fkey` 外键 |
+| `content_objects.v3_ref_count` | `INT NOT NULL DEFAULT 0`（约束 `>= 0`），事务内维护 v3 `turns.refs_bin` 对内容对象的引用计数，支撑 O(1) 保留清理而不必反扫 `refs_bin` |
+| `body_chunks` 外键调整 | 移除指向 `body_streams` 的复合外键，改为直接 `FOREIGN KEY (audit_id) REFERENCES audit_records(audit_id) ON DELETE CASCADE`，使 v3 异常记录无需额外写 `body_streams` 也能保留 raw 分块 |
+| 压缩约束放宽 | `http_header_blocks`、`body_chunks`、`stream_timelines`、`content_objects`、`binary_objects` 的 `compression` 约束统一放宽为 `IN ('none', 'gzip', 'zstd', 'zstd_h1', 'zstd_j1')`（模块 09 §4） |
+| `integrity_events.event_type` | 新增 `'audit_finalized'`，用于 v3 内联终结快路径将采集与语义摘要合并为单条防篡改事件（模块 09 §7） |
+| 索引精简与部分索引 | 删除 5 个未使用的旧索引（`audit_records_route_started_idx`、`audit_records_newapi_request_idx`、`audit_analysis_model_idx`、`audit_analysis_version_idx`、`audit_project_identity_version_idx`）；将 7 个全表索引改为部分索引（`audit_records_parse_started_idx` 仅索引 `pending`/`processing`、`audit_records_caller_due_idx` 仅索引 `pending`、`audit_records_capture_started_idx` 仅索引非 `complete`、`turns_parent_idx`/`turns_response_id_idx` 仅索引非空值、`turns_request_envelope_idx`/`turns_response_envelope_idx` 仅索引 `refs_bin IS NULL` 的 v1/v2 行），使稳态 v3 写入触碰极少 B-tree |
+
+- **元数据级迁移，零重写。** 既有表上的全部 `ALTER TABLE` 仅改目录元数据，全部新增或放宽的 `CHECK`/外键均采用 `NOT VALID`，不触发全表扫描或表重写；历史 v1/v2 行保持原样可读、可校验。
+- 与 002 到 008 一样只由运行时 `migrate()` 应用；离线 SQLite 导入器仍以 001 基线导入并在首次启动时升至版本 9，SQLite 仍只写版本 1。
+- `latestSchemaVersion` 为 9。**旧版本遇到版本 9 的库会拒绝打开审计存储**。
 
 ## 4. HTTP Body 保存方式
 
@@ -297,7 +317,17 @@ Header/Trailer 组写入失败还会逐个记录受影响的 audit/stage，以 `
 
 **批次。** PostgreSQL 上，携带密文超过 16 MiB 的检查点或提交独占一个事务；批次里这类载荷累计到 32 MiB 就不再收集新的操作（`aloneWritePayloadBytes`、`batchPayloadBytes`）。逐操作写入的载荷记为 0，分批不变。SQLite 没有这两条。
 
-**语句数。** `internal/storage/postgres/staged_counts_test.go` 的 `TestStagedWriteStatementCounts` 对一条典型流式请求（四个阶段，各 Body 小于 1 MiB，没有 Trailer，两对都合并）逐操作计数，含 SAVEPOINT 和 RELEASE、不含 BEGIN 和 COMMIT，断言 legacy 22 个操作、unified 4 个，且 unified 的语句更少。提交 `6a3d5c5` 时以采集版本 1 量得 legacy 105 条语句、unified 38 条；之后入站阶段改用嵌套 SAVEPOINT、PostgreSQL 改写版本 2，这两个数没有重新记录。批次的提交数取决于并发和时序，不能从代码推出。
+**语句数。** `internal/storage/postgres/staged_counts_test.go` 的 `TestStagedWriteStatementCounts` 对一条典型流式请求（四个阶段，各 Body 小于 1 MiB，没有 Trailer，两对都合并）逐操作计数，含 SAVEPOINT 和 RELEASE、不含 BEGIN 和 COMMIT，断言 legacy 22 个操作、unified 4 个，且 unified 的语句更少。提交 `6a3d5c5` 时以采集版本 1 量得 legacy 105 条语句、unified 38 条；之后入站阶段改用嵌套 SAVEPOINT、PostgreSQL 改写版本 2 与版本 3，这两个数不再代表版本 3 写路径。批次的提交数取决于并发和时序，不能从代码推出。
+
+### 5.2 原生 `pgx` 单 RTT 批量写者与缓存（Storage v3）
+
+PostgreSQL 写路径在保持单 writer 串行锁与精确局部失败隔离的前提下，采用原生 `pgx` 批量通道（`pgx_writer.go`、`bulk_writer.go`）处理版本 3 写入：
+
+- **单 RTT 共享 `pgx.Batch` 管道**：同一批次内的全部写入阶段——`BeginAudit`、`DELETE FROM audit_inflight`、`CommitAndFinalizeAudit`、v3 `CommitAudit`、`SaveAnalysis`、`SaveProjectIdentity`、`UpsertTokenLink`——合并到同一个 `pgx.Batch` 中以一次 `tx.SendBatch` 往返执行，并聚合多条 `CommitAndFinalizeAudit` 的行与内容对象，大幅降低每条 audit 的语句数与提交数。
+- **零 `SAVEPOINT` 正常路径与按需降级**：无异常批次直接提交而不为每条操作创建 `SAVEPOINT`；若批次遇到可隔离的局部错误（约束冲突、对象身份或重建校验失败），则安全回滚并退回逐操作 `SAVEPOINT` 隔离执行，保证单条异常操作不污染同批正常记录，存储级故障仍整体回滚并触发既有恢复表机制。
+- **同批抵消与免删在途行**：writer 精确跟踪当前在途 `inflightIDs`；当 `BeginAudit(X)` 与提交 `X` 落在同一批次时双向抵消，不产生 `audit_inflight` 的插入或删除 WAL；`available` 模式下未曾写过 `audit_inflight` 的延迟提交也完全跳过 `DELETE FROM audit_inflight`。
+- **零明文读写缓存**：writer 与只读路径维护有界、无明文的元数据缓存（`recentAuditMeta` 8K 环形缓冲、`insightsLinkCache`、`turnParentCache` 与已知内容/二进制对象哈希集），在不改变任何完整性校验与事务隔离规则的前提下省去重复的 `SELECT` 往返；retention 或冷归档删除触发时对应缓存立即失效，保证不返回陈旧存在性判断。
+- **完整性链缓存一致性**：所有写入路径（`CommitAndFinalizeAudit`、`SaveParsedAudit`、`FinishAudit`、`CommitAudit`、`RecoverInterruptedAudits` 与恢复重放）统一经由支持事务与 `SAVEPOINT` 快照/回滚的 `appendIntegrityEventCached` 推进链尾，确保混合 v1/v2/v3 写入与局部回滚后链 MAC 始终严密衔接。
 
 ## 6. 读取与重建
 
@@ -334,7 +364,7 @@ retention 删除旧 audit 前，若仍保留的子轮次依赖将删除的父轮
 - 不再被 content object 引用的 binary objects；
 - 本批被删 audit 的 analysis detail 链上不再被引用的前缀节点（PostgreSQL 运行时，定向逐层裁剪，不做全表扫描）。
 
-GC 使用 `NOT EXISTS` 可达性检查和对象引用索引，不维护可漂移的手工 ref_count。SQLite 实现仍按全表检查；PostgreSQL 运行时只检查本批被删 turns 引用过的候选对象，不做全表扫描（见模块 12 §4）。全局 integrity event chain 不因 audit retention 删除中间事件；对于已经删除的 audit，启动验证仍校验链本身，但不再重算已不存在的 payload。
+GC 结合两种机制：对 v1/v2 轮次继续使用外键、`NOT EXISTS` 可达性检查与对象引用索引；对存储版本 3（`turns.refs_bin IS NOT NULL`）在事务内维护 `content_objects.v3_ref_count`（写入轮次时对引用的外部内容对象递增，删除轮次或改写检查点时按解码后的 `refs_bin` 递减），仅当对象满足 `v3_ref_count = 0` 且不再被任何 v1/v2 `turns`/`turn_context_ops`/`turn_response_items` 引用时才回收。SQLite 实现仍按全表检查；PostgreSQL 运行时只检查本批被删 turns 引用过的候选对象，不做全表扫描（见模块 12 §4）。全局 integrity event chain 不因 audit retention 删除中间事件；对于已经删除的 audit，启动验证仍校验链本身，但不再重算已不存在的 payload。
 
 ## 9. 备份与文件收缩
 

@@ -244,7 +244,7 @@ func validateBodyStream(body BodyStream) error {
 
 func validateChunk(chunk BodyChunk) error {
 	if chunk.AuditID == "" || !validStage(chunk.Stage) || chunk.Seq < 0 || chunk.Offset < 0 || chunk.PlaintextLength < 0 || chunk.EncodedLength < 0 || chunk.ObservedAtNS == 0 || len(chunk.DataEnc) == 0 ||
-		(chunk.Compression != ChunkCompressionNone && chunk.Compression != ChunkCompressionGZIP) {
+		!storage.ValidCompression(chunk.Compression) {
 		return errors.New("sqlite: invalid body chunk")
 	}
 	return nil
@@ -353,7 +353,7 @@ func validateStageFinish(finish StageFinish) error {
 		if timeline.EventCount != finish.Body.StreamEventCount || timeline.EventCount <= 0 ||
 			!validObservedRange(timeline.FirstEventAtNS, timeline.LastEventAtNS) ||
 			timeline.Complete != finish.Body.StreamTimelineComplete || timeline.PlaintextLength <= 0 || len(timeline.DataEnc) == 0 ||
-			(timeline.Compression != ChunkCompressionNone && timeline.Compression != ChunkCompressionGZIP) {
+			!storage.ValidCompression(timeline.Compression) {
 			return errors.New("sqlite: invalid stream timeline")
 		}
 	}

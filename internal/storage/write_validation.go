@@ -29,7 +29,22 @@ func EffectiveCaptureVersion(version int) int {
 }
 
 func validCaptureVersion(version int) bool {
-	return version == 0 || version == CaptureVersion1 || version == CaptureVersion2
+	return version == 0 || version == CaptureVersion1 || version == CaptureVersion2 || version == CaptureVersion3
+}
+
+// ValidCompression reports whether comp is a supported chunk/block/object
+// compression codec name.
+func ValidCompression(comp string) bool {
+	switch comp {
+	case ChunkCompressionNone, ChunkCompressionGZIP, ChunkCompressionZSTD, ChunkCompressionZSTDH1, ChunkCompressionZSTDJ1:
+		return true
+	default:
+		return false
+	}
+}
+
+func validCompressionCode(code int16) bool {
+	return code >= 0 && code <= 4
 }
 
 // StageOrder returns the position of a stage in the fixed capture order, or -1
@@ -69,11 +84,14 @@ func ValidateAuditRecordCapture(record AuditRecord) error {
 		return fmt.Errorf("storage: invalid capture version %d", record.CaptureVersion)
 	}
 	version := EffectiveCaptureVersion(record.CaptureVersion)
-	if len(record.UserAgentEnc) != 0 && version != CaptureVersion2 {
-		return errors.New("storage: user agent ciphertext requires capture version 2")
+	if len(record.UserAgentEnc) != 0 && version != CaptureVersion2 && version != CaptureVersion3 {
+		return errors.New("storage: user agent ciphertext requires capture version 2 or 3")
 	}
 	if record.Inbound == nil {
 		return nil
+	}
+	if version == CaptureVersion3 {
+		return errors.New("storage: capture version 3 BeginAudit does not carry an inbound stage")
 	}
 	inbound := record.Inbound
 	if inbound.Stage.AuditID != record.AuditID || inbound.Stage.Stage != StageRequestReceived {
@@ -106,6 +124,9 @@ func ValidateAuditCheckpoint(checkpoint AuditCheckpoint) error {
 		return fmt.Errorf("storage: invalid capture version %d", checkpoint.CaptureVersion)
 	}
 	version := EffectiveCaptureVersion(checkpoint.CaptureVersion)
+	if version == CaptureVersion3 {
+		return errors.New("storage: checkpoints are not valid for capture version 3")
+	}
 	stages := make(map[string]bool, len(checkpoint.Stages))
 	for _, stage := range checkpoint.Stages {
 		if stage.AuditID != checkpoint.AuditID {
@@ -167,6 +188,29 @@ func ValidateAuditCommit(commit AuditCommit) error {
 	if commit.PayloadBytes < 0 {
 		return errors.New("storage: negative commit payload size")
 	}
+	if version == CaptureVersion3 {
+		if len(commit.Stages) != 0 || len(commit.Headers) != 0 || commit.HeaderBlock != nil {
+			return errors.New("storage: capture version 3 commit must not carry v1/v2 stage or header payloads")
+		}
+		if commit.CaptureBlock == nil {
+			return errors.New("storage: capture version 3 commit requires a capture block")
+		}
+		if err := ValidateCaptureBlock(*commit.CaptureBlock); err != nil {
+			return err
+		}
+		if commit.Record != nil {
+			if commit.Record.AuditID != auditID {
+				return errors.New("storage: capture version 3 commit record id mismatch")
+			}
+			if commit.Record.CaptureVersion != 0 && commit.Record.CaptureVersion != CaptureVersion3 {
+				return errors.New("storage: capture version 3 commit record version mismatch")
+			}
+		}
+		return nil
+	}
+	if commit.CaptureBlock != nil {
+		return errors.New("storage: capture block requires capture version 3")
+	}
 	previous := -1
 	insertsStage := false
 	for _, stage := range commit.Stages {
@@ -191,9 +235,60 @@ func ValidateAuditCommit(commit AuditCommit) error {
 	return nil
 }
 
+// ValidateCaptureBlock checks the fields of a capture version 3 block.
+func ValidateCaptureBlock(block CaptureBlock) error {
+	if len(block.MetaBin) == 0 {
+		return errors.New("storage: capture block requires meta_bin")
+	}
+	if !validCompressionCode(block.SealedComp) || block.SealedLen < 0 || int64(block.SealedLen) > HeaderBlockMaxPlaintextLength || len(block.SealedEnc) == 0 {
+		return errors.New("storage: invalid capture block sealed headers")
+	}
+	hasTL := block.TimelineComp != nil || block.TimelineLen != nil || len(block.TimelineEnc) > 0
+	if hasTL {
+		if block.TimelineComp == nil || block.TimelineLen == nil || len(block.TimelineEnc) == 0 {
+			return errors.New("storage: incomplete capture block timeline fields")
+		}
+		if !validCompressionCode(*block.TimelineComp) || *block.TimelineLen < 0 || int64(*block.TimelineLen) > HeaderBlockMaxPlaintextLength {
+			return errors.New("storage: invalid capture block timeline")
+		}
+	}
+	return nil
+}
+
+// ValidateCommitAndFinalize checks an atomic capture version 3 finalize input.
+func ValidateCommitAndFinalize(req CommitAndFinalize) error {
+	if err := validateAuditFinish(req.Finish); err != nil {
+		return err
+	}
+	if req.Record.AuditID != req.Finish.AuditID {
+		return errors.New("storage: commit-and-finalize audit id mismatch")
+	}
+	if req.Record.CaptureVersion != 0 && req.Record.CaptureVersion != CaptureVersion3 {
+		return fmt.Errorf("storage: commit-and-finalize requires capture version 3, got %d", req.Record.CaptureVersion)
+	}
+	if req.Record.Inbound != nil {
+		return errors.New("storage: commit-and-finalize record must not carry inbound stage")
+	}
+	if req.PayloadBytes < 0 {
+		return errors.New("storage: negative commit-and-finalize payload size")
+	}
+	if err := ValidateCaptureBlock(req.CaptureBlock); err != nil {
+		return err
+	}
+	if req.Parsed != nil {
+		if req.Parsed.Result.AuditID != req.Finish.AuditID {
+			return errors.New("storage: commit-and-finalize parsed result audit id mismatch")
+		}
+		if req.Parsed.Turn != nil && req.Parsed.Turn.AuditID != req.Finish.AuditID {
+			return errors.New("storage: commit-and-finalize turn audit id mismatch")
+		}
+	}
+	return nil
+}
+
 // ValidateHeaderBlock checks the stored triple of a header block.
 func ValidateHeaderBlock(block HeaderBlock) error {
-	if block.Compression != ChunkCompressionNone && block.Compression != ChunkCompressionGZIP {
+	if !ValidCompression(block.Compression) {
 		return errors.New("storage: invalid header block compression")
 	}
 	if block.PlaintextLength < 0 || block.PlaintextLength > HeaderBlockMaxPlaintextLength || len(block.DataEnc) == 0 {
@@ -210,7 +305,7 @@ func ValidateOwnedChunk(auditID string, chunk BodyChunk) error {
 	}
 	if StageOrder(chunk.Stage) < 0 || chunk.Seq < 0 || chunk.Offset < 0 || chunk.PlaintextLength < 0 || chunk.EncodedLength < 0 ||
 		chunk.ObservedAtNS == 0 || len(chunk.DataEnc) == 0 ||
-		(chunk.Compression != ChunkCompressionNone && chunk.Compression != ChunkCompressionGZIP) {
+		!ValidCompression(chunk.Compression) {
 		return errors.New("storage: invalid body chunk")
 	}
 	return nil
@@ -296,7 +391,7 @@ func validateStageCommit(version int, auditID string, commit StageCommit) error 
 		if timeline.EventCount != body.StreamEventCount || timeline.EventCount <= 0 ||
 			!validRange(timeline.FirstEventAtNS, timeline.LastEventAtNS) ||
 			timeline.Complete != body.StreamTimelineComplete || timeline.PlaintextLength <= 0 || len(timeline.DataEnc) == 0 ||
-			(timeline.Compression != ChunkCompressionNone && timeline.Compression != ChunkCompressionGZIP) {
+			!ValidCompression(timeline.Compression) {
 			return errors.New("storage: invalid stream timeline")
 		}
 	}

@@ -530,3 +530,51 @@ func TestArchiveDependsOnNoStore(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureV3RecordLineDigestAndSummary(t *testing.T) {
+	record := fullRecord(t)
+	record.Audit.CaptureVersion = storage.CaptureVersion3
+	record.Headers.CaptureVersion = storage.CaptureVersion3
+	record.IntegrityEvents = []IntegrityEvent{{
+		Sequence:      1,
+		EventType:     "audit_finalized",
+		PayloadDigest: hashOf(0x41),
+		EventMAC:      hashOf(0x42),
+		CreatedAtNS:   1764300001200000000,
+	}}
+	if err := record.Canonicalize(); err != nil {
+		t.Fatalf("canonicalize v3 record: %v", err)
+	}
+	wantDigest, err := Digest(record)
+	if err != nil {
+		t.Fatalf("digest v3 record: %v", err)
+	}
+	line, encDigest, _, err := EncodeLine(record)
+	if err != nil {
+		t.Fatalf("encode v3 line: %v", err)
+	}
+	if encDigest != wantDigest {
+		t.Fatal("encode v3 digest mismatch")
+	}
+	decoded, decDigest, err := DecodeLine(line)
+	if err != nil {
+		t.Fatalf("decode v3 line: %v", err)
+	}
+	if decDigest != wantDigest {
+		t.Fatal("decode v3 digest mismatch")
+	}
+	if decoded.Audit.CaptureVersion != storage.CaptureVersion3 || decoded.Headers.CaptureVersion != storage.CaptureVersion3 {
+		t.Fatalf("decoded capture_version = %d / %d", decoded.Audit.CaptureVersion, decoded.Headers.CaptureVersion)
+	}
+	if len(decoded.IntegrityEvents) != 1 || decoded.IntegrityEvents[0].EventType != "audit_finalized" {
+		t.Fatalf("decoded integrity events = %+v", decoded.IntegrityEvents)
+	}
+	gotDigest, err := Digest(decoded)
+	if err != nil || gotDigest != wantDigest {
+		t.Fatalf("decoded v3 digest mismatch: err=%v", err)
+	}
+	summary := decoded.Summary()
+	if summary.UserAgent == nil || summary.UserAgent.Value != "client/1.0" {
+		t.Fatalf("v3 summary User-Agent = %+v", summary.UserAgent)
+	}
+}

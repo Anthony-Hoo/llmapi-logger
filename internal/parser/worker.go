@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llmapi-logger/internal/auditmodel"
@@ -19,27 +21,75 @@ import (
 
 const defaultScanInterval = 30 * time.Second
 
-// Worker owns one bounded queue and one parser goroutine. Queue saturation is
-// intentionally non-blocking; pending rows are picked up by later scans.
+type workerQueueItem struct {
+	job          FinalizeJob
+	analyzed     bool
+	analysisMeta *storage.AnalysisAuditMeta
+	input        Input
+	result       Result
+	savedStatus  string
+}
+
+type parallelTask struct {
+	job           FinalizeJob
+	audit         storage.ParserAudit
+	jobCtx        context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	analyzed      bool
+	analysisMeta  *storage.AnalysisAuditMeta
+	input         Input
+	result        Result
+	prepared      *auditmodel.PreparedTurn
+	storageResult storage.ParsedResult
+	savedStatus   string
+	panicked      bool
+}
+
+var closedDoneChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func defaultWorkerConcurrency() int {
+	n := runtime.GOMAXPROCS(0) / 2
+	if n < 2 {
+		n = 2
+	}
+	if n > 8 {
+		n = 8
+	}
+	return n
+}
+
+// Worker owns one bounded queue and an ordered-commit parallel parser pool.
+// Queue saturation is intentionally non-blocking; pending rows are picked up
+// by later scans.
 //
 // The queue is one FIFO for both inputs: audits Notify enqueues (at most
 // QueueCapacity waiting) and jobs Submit enqueues (at most
-// FinalizeQueueCapacity waiting), so audits are parsed in the order they were
-// handed over. Enqueueing happens under mu, as Close's drain does, so every
-// job's plaintext is released exactly once.
+// FinalizeQueueCapacity waiting). CPU-intensive parsing, normalization,
+// canonicalization, compression, and encryption run across multiple CPU cores,
+// while claims, SaveParsedAudit commits, and insights/backfill updates run in
+// exact hand-over order on the coordinator goroutine. Enqueueing happens under
+// mu, as Close's drain does, so every job's plaintext is released exactly once.
 type Worker struct {
 	store   Store
 	cipher  security.Cipher
 	parsers map[string]Parser
 	logger  *slog.Logger
-	queue   chan FinalizeJob
-	// Only the parser goroutine accesses this bounded recovery backlog.
+	queue   chan workerQueueItem
+	// Only the coordinator goroutine accesses this bounded recovery backlog.
 	// A failed release must be retried before the same audit can be claimed.
 	pendingReleases map[string]struct{}
 
 	scanInterval time.Duration
 	jobDeadline  time.Duration
-	now          func() time.Time
+	concurrency  int
+	inFlight            atomic.Int64
+	lastTurnCreatedAtNS atomic.Int64
+	now                 func() time.Time
 
 	// Guarded by mu; read once per audit by the parser goroutine.
 	headerAllowlist []string
@@ -103,12 +153,28 @@ func NewWorker(store Store, cipher security.Cipher, parsers []Parser, logger *sl
 		cipher:          cipher,
 		parsers:         indexed,
 		logger:          logger,
-		queue:           make(chan FinalizeJob, FinalizeQueueCapacity),
+		queue:           make(chan workerQueueItem, FinalizeQueueCapacity),
 		pendingReleases: make(map[string]struct{}),
 		scanInterval:    defaultScanInterval,
 		jobDeadline:     defaultJobDeadline,
+		concurrency:     defaultWorkerConcurrency(),
 		now:             time.Now,
 	}, nil
+}
+
+// SetConcurrency configures the number of parallel CPU worker goroutines for
+// parse/normalize/prepare work. Commits remain strictly FIFO-ordered. Values
+// <= 1 run synchronously on a single goroutine. Call it before Start.
+func (worker *Worker) SetConcurrency(n int) {
+	if worker == nil {
+		return
+	}
+	if n < 1 {
+		n = 1
+	}
+	worker.mu.Lock()
+	worker.concurrency = n
+	worker.mu.Unlock()
 }
 
 // SetHeaderAllowlist names the inbound request headers decrypted into
@@ -140,6 +206,14 @@ func (worker *Worker) headerNames() []string {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	return worker.headerAllowlist
+}
+
+// HeaderAllowlist returns a copy of the configured inbound header allowlist.
+func (worker *Worker) HeaderAllowlist() []string {
+	if worker == nil {
+		return nil
+	}
+	return append([]string(nil), worker.headerNames()...)
 }
 
 // AuditAnalyzer derives insights from one successfully parsed audit. It runs
@@ -192,8 +266,18 @@ func (worker *Worker) Start(ctx context.Context) error {
 	runContext, cancel := context.WithCancel(ctx)
 	worker.started = true
 	worker.cancel = cancel
-	worker.wait.Add(1)
-	go worker.run(runContext)
+	concurrency := worker.concurrency
+	if concurrency <= 1 {
+		worker.wait.Add(1)
+		go worker.run(runContext)
+	} else {
+		workCh := make(chan *parallelTask, concurrency)
+		worker.wait.Add(concurrency + 1)
+		for range concurrency {
+			go worker.runCPUWorker(runContext, workCh)
+		}
+		go worker.runParallel(runContext, workCh, concurrency)
+	}
 	worker.mu.Unlock()
 
 	worker.scan(runContext)
@@ -206,10 +290,10 @@ func (worker *Worker) Notify(auditID string) bool {
 	if worker == nil || strings.TrimSpace(auditID) == "" {
 		return false
 	}
-	return worker.enqueue(FinalizeJob{Audit: storage.ParserAudit{AuditID: auditID}}, QueueCapacity)
+	return worker.enqueueItem(workerQueueItem{job: FinalizeJob{Audit: storage.ParserAudit{AuditID: auditID}}}, QueueCapacity)
 }
 
-// Submit hands a committed audit to the parser goroutine without waiting
+// Submit hands a committed audit to the parser pool without waiting
 // (design G.1). A job with evidence is parsed from that evidence instead of
 // the stored rows; an id-only job is parsed like a notified audit. Submit
 // takes the job's plaintext: its Release runs exactly once, when the job is
@@ -221,23 +305,53 @@ func (worker *Worker) Submit(job FinalizeJob) bool {
 		releaseJob(job)
 		return false
 	}
-	if !worker.enqueue(job, FinalizeQueueCapacity) {
+	if !worker.enqueueItem(workerQueueItem{job: job}, FinalizeQueueCapacity) {
 		releaseJob(job)
 		return false
 	}
 	return true
 }
 
-// enqueue adds a job unless the worker is closed or limit jobs are already
-// waiting.
-func (worker *Worker) enqueue(job FinalizeJob, limit int) bool {
+// SubmitAnalyzed enqueues an already-committed, inline-parsed audit for
+// asynchronous insights and project identity analysis, reusing its pre-decoded
+// Input and Result (including Result.Exchange). Returns false when the queue
+// is full or closed; the insights backfill will pick up the row later.
+func (worker *Worker) SubmitAnalyzed(audit storage.ParserAudit, input Input, result Result, savedStatus string) bool {
+	return worker.SubmitAnalyzedWithMeta(audit, nil, input, result, savedStatus)
+}
+
+// SubmitAnalyzedWithMeta is like SubmitAnalyzed and additionally supplies the
+// audit's AnalysisAuditMeta so insights.Runner.AnalyzeAuditWithMeta can skip
+// LoadAnalysisAuditMeta.
+func (worker *Worker) SubmitAnalyzedWithMeta(audit storage.ParserAudit, meta *storage.AnalysisAuditMeta, input Input, result Result, savedStatus string) bool {
+	if worker == nil || strings.TrimSpace(audit.AuditID) == "" {
+		return false
+	}
+	var ownedMeta *storage.AnalysisAuditMeta
+	if meta != nil {
+		cp := *meta
+		ownedMeta = &cp
+	}
+	return worker.enqueueItem(workerQueueItem{
+		job:          FinalizeJob{Audit: audit},
+		analyzed:     true,
+		analysisMeta: ownedMeta,
+		input:        input,
+		result:       result,
+		savedStatus:  savedStatus,
+	}, FinalizeQueueCapacity)
+}
+
+// enqueueItem adds an item unless the worker is closed or limit items are
+// already waiting.
+func (worker *Worker) enqueueItem(item workerQueueItem, limit int) bool {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	if worker.closed || len(worker.queue) >= limit {
 		return false
 	}
 	select {
-	case worker.queue <- job:
+	case worker.queue <- item:
 		return true
 	default:
 		return false
@@ -250,12 +364,13 @@ func releaseJob(job FinalizeJob) {
 	}
 }
 
-// QueueLength returns the current in-memory backlog for readiness reporting.
+// QueueLength returns the current in-memory backlog (queued plus in-flight)
+// for readiness reporting.
 func (worker *Worker) QueueLength() int {
 	if worker == nil {
 		return 0
 	}
-	return len(worker.queue)
+	return len(worker.queue) + int(worker.inFlight.Load())
 }
 
 // Close stops background scans and waits for the current parse operation. It
@@ -280,8 +395,8 @@ func (worker *Worker) Close() {
 	// of those the goroutine did not reach. Their rows stay pending.
 	for {
 		select {
-		case job := <-worker.queue:
-			releaseJob(job)
+		case item := <-worker.queue:
+			releaseJob(item.job)
 		default:
 			return
 		}
@@ -296,8 +411,12 @@ func (worker *Worker) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case job := <-worker.queue:
-			worker.serve(ctx, job)
+		case item := <-worker.queue:
+			if item.analyzed {
+				worker.analyzeWithMeta(ctx, item.job.Audit, item.analysisMeta, item.input, item.result, item.savedStatus)
+			} else {
+				worker.serve(ctx, item.job)
+			}
 		case <-ticker.C:
 			worker.retryProcessingReleases(ctx)
 			worker.scan(ctx)
@@ -306,6 +425,212 @@ func (worker *Worker) run(ctx context.Context) {
 			worker.runIdleTasks(ctx)
 		}
 	}
+}
+
+func (worker *Worker) runCPUWorker(ctx context.Context, workCh <-chan *parallelTask) {
+	defer worker.wait.Done()
+	for task := range workCh {
+		worker.executeParallelTask(ctx, task)
+	}
+}
+
+func (worker *Worker) runParallel(ctx context.Context, workCh chan<- *parallelTask, concurrency int) {
+	defer worker.wait.Done()
+	ticker := time.NewTicker(worker.scanInterval)
+	defer ticker.Stop()
+	var pending []*parallelTask
+	defer func() {
+		close(workCh)
+		for _, task := range pending {
+			<-task.done
+			if task.cancel != nil {
+				task.cancel()
+			}
+			releaseJob(task.job)
+			worker.inFlight.Add(-1)
+		}
+	}()
+
+	dispatch := func(item workerQueueItem) {
+		if item.analyzed {
+			task := &parallelTask{
+				job:          item.job,
+				audit:        item.job.Audit,
+				done:         closedDoneChan,
+				analyzed:     true,
+				analysisMeta: item.analysisMeta,
+				input:        item.input,
+				result:       item.result,
+				savedStatus:  item.savedStatus,
+			}
+			worker.inFlight.Add(1)
+			pending = append(pending, task)
+			return
+		}
+		jobCtx, cancel := context.WithTimeoutCause(ctx, worker.jobDeadline, errJobDeadline)
+		audit := item.job.Audit
+		if item.job.Evidence == nil {
+			if !worker.mayClaim(audit.AuditID) {
+				cancel()
+				releaseJob(item.job)
+				return
+			}
+			loaded, err := worker.store.LoadParserAudit(jobCtx, audit.AuditID)
+			if err != nil {
+				worker.logger.Warn("parser audit load failed", "audit_id", audit.AuditID, "error_code", "audit_load_failed")
+				cancel()
+				releaseJob(item.job)
+				return
+			}
+			audit = loaded
+		} else if !worker.mayClaim(audit.AuditID) {
+			cancel()
+			releaseJob(item.job)
+			return
+		}
+		if !worker.claim(ctx, jobCtx, audit.AuditID) {
+			cancel()
+			releaseJob(item.job)
+			return
+		}
+		task := &parallelTask{
+			job:    item.job,
+			audit:  audit,
+			jobCtx: jobCtx,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		worker.inFlight.Add(1)
+		pending = append(pending, task)
+		workCh <- task
+	}
+
+	commitHead := func() {
+		head := pending[0]
+		pending[0] = nil
+		pending = pending[1:]
+		worker.commitParallelTask(ctx, head)
+	}
+
+	for {
+		if len(pending) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case item := <-worker.queue:
+				dispatch(item)
+			case <-ticker.C:
+				worker.retryProcessingReleases(ctx)
+				worker.scan(ctx)
+				worker.backfill(ctx)
+				worker.projectBackfill(ctx)
+				worker.runIdleTasks(ctx)
+			}
+			continue
+		}
+		if len(pending) < concurrency {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pending[0].done:
+				commitHead()
+			case item := <-worker.queue:
+				dispatch(item)
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-pending[0].done:
+			commitHead()
+		}
+	}
+}
+
+func (worker *Worker) executeParallelTask(ctx context.Context, task *parallelTask) {
+	defer close(task.done)
+	if ctx.Err() != nil {
+		return
+	}
+	var input Input
+	var evidenceErr error
+	if task.job.Evidence != nil {
+		input, evidenceErr = worker.inputFromEvidence(task.audit, task.job.Evidence)
+	} else {
+		input, evidenceErr = worker.loadInput(task.jobCtx, task.audit)
+	}
+	implementation := worker.parsers[task.audit.ParserName]
+	result := Result{}
+	if implementation == nil {
+		result.Status = StatusSkipped
+		result.ErrorCode = "parser_not_registered"
+	} else if !input.Request.Present && !input.Response.Present && evidenceErr == nil {
+		result.Status = StatusSkipped
+		result.ErrorCode = "no_body"
+	} else {
+		result = parseSafely(task.jobCtx, implementation, input)
+	}
+	prepared, panicked := worker.prepareSafely(task.jobCtx, task.audit, implementation, input, evidenceErr, &result)
+	task.input = input
+	task.result = result
+	task.prepared = prepared
+	task.panicked = panicked
+	if panicked || ctx.Err() != nil || jobExpired(task.jobCtx) {
+		return
+	}
+	task.storageResult, task.savedStatus = buildStorageParsedResult(worker.cipher, worker.logger, worker.now, task.audit, implementation, result, prepared)
+}
+
+func (worker *Worker) commitParallelTask(ctx context.Context, task *parallelTask) {
+	defer func() {
+		if task.cancel != nil {
+			task.cancel()
+		}
+		releaseJob(task.job)
+		worker.inFlight.Add(-1)
+	}()
+	if task.analyzed {
+		if ctx.Err() == nil {
+			worker.analyzeWithMeta(ctx, task.audit, task.analysisMeta, task.input, task.result, task.savedStatus)
+		}
+		return
+	}
+	if task.panicked {
+		worker.logger.Warn("parser normalization failed", "audit_id", task.audit.AuditID, "error_code", "normalize_panic")
+		worker.releaseProcessing(ctx, task.audit.AuditID)
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if jobExpired(task.jobCtx) {
+		worker.logger.Warn("parser job deadline exceeded", "audit_id", task.audit.AuditID, "error_code", "parse_deadline_exceeded")
+		worker.releaseProcessing(ctx, task.audit.AuditID)
+		return
+	}
+	if task.prepared != nil {
+		task.prepared.CreatedAtNS = worker.nextTurnCreatedAtNS()
+	}
+	err := worker.store.SaveParsedAudit(task.jobCtx, storage.ParsedAudit{Result: task.storageResult, Turn: task.prepared})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() != nil {
+				return
+			}
+			if jobExpired(task.jobCtx) {
+				worker.logger.Warn("parser job deadline exceeded", "audit_id", task.audit.AuditID, "error_code", "parse_deadline_exceeded")
+				worker.releaseProcessing(ctx, task.audit.AuditID)
+			}
+			worker.backfillUnsure(task.audit.AuditID)
+			return
+		}
+		worker.logger.Warn("parser result save failed", "audit_id", task.audit.AuditID, "error_code", "parsed_result_save_failed", "storage_error", storage.ErrorClass(err))
+		worker.releaseProcessing(ctx, task.audit.AuditID)
+		worker.backfillUnsure(task.audit.AuditID)
+		return
+	}
+	worker.analyze(ctx, task.audit, task.input, task.result, task.savedStatus)
 }
 
 func (worker *Worker) scan(ctx context.Context) {
@@ -473,6 +798,10 @@ func (worker *Worker) prepareSafely(ctx context.Context, audit storage.ParserAud
 // worker is stopping, is reported to backfillLater: the backfill's watermark
 // may already cover it.
 func (worker *Worker) analyze(ctx context.Context, audit storage.ParserAudit, input Input, result Result, savedStatus string) {
+	worker.analyzeWithMeta(ctx, audit, nil, input, result, savedStatus)
+}
+
+func (worker *Worker) analyzeWithMeta(ctx context.Context, audit storage.ParserAudit, meta *storage.AnalysisAuditMeta, input Input, result Result, savedStatus string) {
 	analyzer := worker.auditAnalyzer()
 	if analyzer == nil || (savedStatus != StatusOK && savedStatus != StatusPartial) {
 		return
@@ -484,7 +813,7 @@ func (worker *Worker) analyze(ctx context.Context, audit storage.ParserAudit, in
 	// The optional project identity hook is independent of the insights
 	// result; it runs first so an analysis failure cannot skip it.
 	worker.analyzeProject(ctx, audit, input, result)
-	err := runAnalyzer(ctx, analyzer, audit, input, result)
+	err := runAnalyzerWithMeta(ctx, analyzer, meta, audit, input, result)
 	if err == nil || ctx.Err() != nil {
 		return
 	}
@@ -503,7 +832,11 @@ var errAnalyzerPanic = errors.New("parser: analyzer panic")
 
 // runAnalyzer invokes the analyzer hook shared by live parsing and the
 // insights backfill, converting a panic into errAnalyzerPanic.
-func runAnalyzer(ctx context.Context, analyzer AuditAnalyzer, audit storage.ParserAudit, input Input, result Result) (err error) {
+func runAnalyzer(ctx context.Context, analyzer AuditAnalyzer, audit storage.ParserAudit, input Input, result Result) error {
+	return runAnalyzerWithMeta(ctx, analyzer, nil, audit, input, result)
+}
+
+func runAnalyzerWithMeta(ctx context.Context, analyzer AuditAnalyzer, meta *storage.AnalysisAuditMeta, audit storage.ParserAudit, input Input, result Result) (err error) {
 	defer func() {
 		if recover() != nil {
 			err = errAnalyzerPanic
@@ -513,22 +846,45 @@ func runAnalyzer(ctx context.Context, analyzer AuditAnalyzer, audit storage.Pars
 	if _, suffix, found := strings.Cut(endpoint, "."); found {
 		endpoint = suffix
 	}
-	return analyzer.AnalyzeAudit(ctx, insights.Input{
-		AuditID:          audit.AuditID,
-		Protocol:         audit.Protocol,
-		Endpoint:         endpoint,
-		Request:          input.Request.Data,
-		RequestComplete:  input.Request.Complete,
-		Response:         input.Response.Data,
-		ResponseComplete: input.Response.Complete,
-		ResponseIsStream: result.ObservedStream != nil && *result.ObservedStream,
-		StopReason:       result.StopReason,
-		Headers:          input.Headers,
-		RequestModel:     result.RequestModel,
-		ResponseModel:    result.ResponseModel,
-		Usage:            result.Normalized,
-		Conversation:     result.Conversation,
-	})
+	var reqRoot, respRoot map[string]any
+	skipResponseReparse := false
+	if result.Exchange != nil {
+		reqRoot = result.Exchange.RequestRoot
+		respRoot = result.Exchange.ResponseRoot
+		if result.Exchange.ResponseParsed && respRoot != nil {
+			skipResponseReparse = true
+		}
+	}
+	in := insights.Input{
+		AuditID:             audit.AuditID,
+		Protocol:            audit.Protocol,
+		Endpoint:            endpoint,
+		Request:             input.Request.Data,
+		RequestComplete:     input.Request.Complete,
+		Response:            input.Response.Data,
+		ResponseComplete:    input.Response.Complete,
+		ResponseIsStream:    result.ObservedStream != nil && *result.ObservedStream,
+		StopReason:          result.StopReason,
+		Headers:             input.Headers,
+		RequestModel:        result.RequestModel,
+		ResponseModel:       result.ResponseModel,
+		Usage:               result.Normalized,
+		Conversation:        result.Conversation,
+		RequestRoot:         reqRoot,
+		ResponseRoot:        respRoot,
+		SkipResponseReparse: skipResponseReparse,
+	}
+	// OpenAI session linking uses turns.conversation_id when present; if the
+	// caller supplied meta without ConversationID on an OpenAI audit, fall
+	// back to AnalyzeAudit so LoadAnalysisAuditMeta can supply it.
+	if meta != nil && (!strings.EqualFold(audit.Protocol, "openai") || (meta.ConversationID != nil && *meta.ConversationID != "")) {
+		if withMeta, ok := analyzer.(interface {
+			AnalyzeAuditWithMeta(context.Context, storage.AnalysisAuditMeta, insights.Input) error
+		}); ok {
+			return withMeta.AnalyzeAuditWithMeta(ctx, *meta, in)
+		}
+	}
+	return analyzer.AnalyzeAudit(ctx, in)
 }
 
 func (worker *Worker) releaseProcessing(ctx context.Context, auditID string) bool {
@@ -559,6 +915,51 @@ func (worker *Worker) retryProcessingReleases(ctx context.Context) {
 // prepared instead (prepareRequestOnlyTurn): its response layout is none, and
 // the response raw stays as the only evidence of the response.
 func (worker *Worker) prepareTurn(ctx context.Context, audit storage.ParserAudit, implementation Parser, input Input, result *Result) *auditmodel.PreparedTurn {
+	metaLookup, fallbackLookup := worker.objectLookups(ctx)
+	useLegacyGZIP := !worker.storeSupportsZSTD()
+	return prepareTurnWith(ctx, audit, implementation, input, result, worker.cipher, metaLookup, fallbackLookup, useLegacyGZIP, worker.now)
+}
+
+func (worker *Worker) storeSupportsZSTD() bool {
+	if _, ok := worker.store.(ObjectMetaStore); ok {
+		return true
+	}
+	if capStore, ok := worker.store.(interface{ SupportsZSTD() bool }); ok {
+		return capStore.SupportsZSTD()
+	}
+	return false
+}
+
+func (worker *Worker) objectLookups(ctx context.Context) (auditmodel.ObjectMetaLookup, auditmodel.ObjectLookup) {
+	var metaLookup auditmodel.ObjectMetaLookup
+	if metaStore, ok := worker.store.(ObjectMetaStore); ok {
+		metaLookup = func(contentHashes, binaryHashes [][]byte) (map[string]auditmodel.StoredContentMeta, map[string]auditmodel.StoredBinaryMeta, error) {
+			return metaStore.LookupAuditObjectMeta(ctx, contentHashes, binaryHashes)
+		}
+	}
+	var fallbackLookup auditmodel.ObjectLookup
+	if existing, ok := worker.store.(interface {
+		LookupAuditObjects(context.Context, [][]byte, [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error)
+	}); ok {
+		fallbackLookup = func(contentHashes, binaryHashes [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error) {
+			return existing.LookupAuditObjects(ctx, contentHashes, binaryHashes)
+		}
+	}
+	return metaLookup, fallbackLookup
+}
+
+func prepareTurnWith(
+	ctx context.Context,
+	audit storage.ParserAudit,
+	implementation Parser,
+	input Input,
+	result *Result,
+	cipher security.Cipher,
+	metaLookup auditmodel.ObjectMetaLookup,
+	fallbackLookup auditmodel.ObjectLookup,
+	useLegacyGZIP bool,
+	now func() time.Time,
+) *auditmodel.PreparedTurn {
 	if implementation == nil || result == nil || !input.Request.Complete {
 		return nil
 	}
@@ -567,14 +968,14 @@ func (worker *Worker) prepareTurn(ctx context.Context, audit storage.ParserAudit
 		return nil
 	}
 	if result.Status != StatusOK || (input.Response.Present && !input.Response.Complete) {
-		return worker.prepareRequestOnlyTurn(ctx, audit, implementation, normalizer, input, result)
+		return prepareRequestOnlyTurnWith(ctx, audit, implementation, normalizer, input, result, cipher, metaLookup, fallbackLookup, useLegacyGZIP, now)
 	}
 	turn, err := normalizer.NormalizeAudit(ctx, input, *result)
 	if errors.Is(err, ErrStreamResidueTooLarge) {
 		// The response is complete and was parsed; its stream only carries
 		// more than the envelope may hold. The parse stays ok, the response
 		// raw stays, and the request can still be released.
-		prepared := worker.prepareRequestOnlyTurn(ctx, audit, implementation, normalizer, input, result)
+		prepared := prepareRequestOnlyTurnWith(ctx, audit, implementation, normalizer, input, result, cipher, metaLookup, fallbackLookup, useLegacyGZIP, now)
 		if prepared != nil {
 			if result.ErrorCode == "" {
 				result.ErrorCode = ErrorCodeResponseNotNormalized
@@ -588,22 +989,22 @@ func (worker *Worker) prepareTurn(ctx context.Context, audit storage.ParserAudit
 		result.ParsedJSON = nil
 		return nil
 	}
-	return worker.prepareNormalizedTurn(ctx, audit, turn, result)
+	return prepareNormalizedTurnWith(audit, turn, result, cipher, metaLookup, fallbackLookup, useLegacyGZIP, now)
 }
 
-// prepareRequestOnlyTurn prepares a turn from the request alone for an audit
-// whose response was captured but cannot be carried by the turn: it is
-// incomplete, the parse is partial because of it, or the normalizer declined
-// it. The request must be one a full turn would accept: a complete body, which
-// the parser reads without fault on its own (so a partial parse is partial
-// because of the response), and which normalizes and verifies against its
-// decoded bytes. Whatever fails, it returns nil and leaves the result as it
-// is: the audit then keeps all of its raw, as it did before.
-//
-// The normalizer is called with the response removed from the input, which
-// every normalizer answers with response layout none; no protocol needs its
-// own request-only path.
-func (worker *Worker) prepareRequestOnlyTurn(ctx context.Context, audit storage.ParserAudit, implementation Parser, normalizer AuditNormalizer, input Input, result *Result) *auditmodel.PreparedTurn {
+func prepareRequestOnlyTurnWith(
+	ctx context.Context,
+	audit storage.ParserAudit,
+	implementation Parser,
+	normalizer AuditNormalizer,
+	input Input,
+	result *Result,
+	cipher security.Cipher,
+	metaLookup auditmodel.ObjectMetaLookup,
+	fallbackLookup auditmodel.ObjectLookup,
+	useLegacyGZIP bool,
+	now func() time.Time,
+) *auditmodel.PreparedTurn {
 	if result.Status != StatusOK && result.Status != StatusPartial {
 		return nil
 	}
@@ -627,7 +1028,7 @@ func (worker *Worker) prepareRequestOnlyTurn(ctx context.Context, audit storage.
 	// A failed check must not relabel the parse: the audit then stays as it
 	// was before request-only turns existed.
 	probe := *result
-	return worker.prepareNormalizedTurn(ctx, audit, turn, &probe)
+	return prepareNormalizedTurnWith(audit, turn, &probe, cipher, metaLookup, fallbackLookup, useLegacyGZIP, now)
 }
 
 // ErrorCodeResponseNotNormalized is the parse error code of an ok parse whose
@@ -647,24 +1048,26 @@ func responseMessages(value *conversation.Conversation) []conversation.Message {
 	return messages
 }
 
-// prepareNormalizedTurn fills the audit fields of a normalized turn and
+// prepareNormalizedTurnWith fills the audit fields of a normalized turn and
 // prepares it with the reconstruction check. A failed check marks the parse
 // partial with reconstruction_failed.
-func (worker *Worker) prepareNormalizedTurn(ctx context.Context, audit storage.ParserAudit, turn auditmodel.Turn, result *Result) *auditmodel.PreparedTurn {
+func prepareNormalizedTurnWith(
+	audit storage.ParserAudit,
+	turn auditmodel.Turn,
+	result *Result,
+	cipher security.Cipher,
+	metaLookup auditmodel.ObjectMetaLookup,
+	fallbackLookup auditmodel.ObjectLookup,
+	useLegacyGZIP bool,
+	now func() time.Time,
+) *auditmodel.PreparedTurn {
 	turn.AuditID = audit.AuditID
 	turn.Protocol = audit.Protocol
 	turn.ParserName = audit.ParserName
 	turn.ResponseID = result.ResponseID
-	turn.CreatedAtNS = worker.now().UnixNano()
-	var lookup auditmodel.ObjectLookup
-	if existing, ok := worker.store.(interface {
-		LookupAuditObjects(context.Context, [][]byte, [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error)
-	}); ok {
-		lookup = func(contentHashes, binaryHashes [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error) {
-			return existing.LookupAuditObjects(ctx, contentHashes, binaryHashes)
-		}
-	}
-	prepared, err := auditmodel.PrepareWithLookup(turn, worker.cipher, lookup)
+	turn.CreatedAtNS = now().UnixNano()
+	turn.UseLegacyGZIP = useLegacyGZIP
+	prepared, err := auditmodel.PrepareWithMetaLookup(turn, cipher, metaLookup, fallbackLookup)
 	if err != nil {
 		result.Status = StatusPartial
 		result.ErrorCode = "reconstruction_failed"
@@ -684,6 +1087,10 @@ func parseSafely(ctx context.Context, implementation Parser, input Input) (resul
 }
 
 func (worker *Worker) normalizeResult(result *Result, input Input, evidenceErr error) {
+	normalizeResultFields(result, input, evidenceErr)
+}
+
+func normalizeResultFields(result *Result, input Input, evidenceErr error) {
 	if result.Status == "" {
 		if result.IsUsable() {
 			result.Status = StatusOK
@@ -723,25 +1130,69 @@ func (worker *Worker) normalizeResult(result *Result, input Input, evidenceErr e
 // persistResult saves the parse and returns the status it actually stored,
 // which encryption failures downgrade to error.
 func (worker *Worker) persistResult(ctx context.Context, audit storage.ParserAudit, implementation Parser, result Result, prepared *auditmodel.PreparedTurn) (string, error) {
+	if prepared != nil {
+		prepared.CreatedAtNS = worker.nextTurnCreatedAtNS()
+	}
+	storageResult, status := buildStorageParsedResult(worker.cipher, worker.logger, worker.now, audit, implementation, result, prepared)
+	return status, worker.store.SaveParsedAudit(ctx, storage.ParsedAudit{Result: storageResult, Turn: prepared})
+}
+
+// nextTurnCreatedAtNS returns a strictly increasing timestamp for committed
+// turns so parallel CPU workers or coarse OS clocks never invert or tie
+// turns.created_at_ns, which parent-turn linking compares with strict <.
+func (worker *Worker) nextTurnCreatedAtNS() int64 {
+	candidate := worker.now().UnixNano()
+	if candidate <= 0 {
+		candidate = 1
+	}
+	for {
+		prev := worker.lastTurnCreatedAtNS.Load()
+		next := candidate
+		if next <= prev {
+			next = prev + 1
+		}
+		if worker.lastTurnCreatedAtNS.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func buildStorageParsedResult(
+	cipher security.Cipher,
+	logger *slog.Logger,
+	now func() time.Time,
+	audit storage.ParserAudit,
+	implementation Parser,
+	result Result,
+	prepared *auditmodel.PreparedTurn,
+) (storage.ParsedResult, string) {
 	parserVersion := "1"
 	if implementation != nil {
 		parserVersion = implementation.Version()
 	}
 	plaintext, generatedPlaintext := parsedResultPlaintext(result, prepared)
-	// Large results, chiefly the fallback conversation, are compressed inside
-	// the encrypted payload; see auditmodel.SealParsedResult.
-	encrypted, err := auditmodel.SealParsedResult(worker.cipher, audit.AuditID, audit.ParserName, plaintext)
-	if errors.Is(err, auditmodel.ErrParsedResultAAD) {
-		worker.logger.Warn("parser result AAD failed", "audit_id", audit.AuditID, "error_code", "parsed_json_aad_failed")
-		result.Status = StatusError
-		result.ErrorCode = "parsed_json_aad_failed"
-	} else if err != nil {
-		worker.logger.Warn("parser result encryption failed", "audit_id", audit.AuditID, "error_code", "parsed_json_encryption_failed")
-		result.Status = StatusError
-		result.ErrorCode = "parsed_json_encryption_failed"
-	}
-	if generatedPlaintext {
-		clear(plaintext)
+	var encrypted []byte
+	if len(plaintext) > 0 {
+		// Large results, chiefly the fallback conversation, are compressed
+		// inside the encrypted payload; see auditmodel.SealParsedResult.
+		var err error
+		encrypted, err = auditmodel.SealParsedResult(cipher, audit.AuditID, audit.ParserName, plaintext)
+		if errors.Is(err, auditmodel.ErrParsedResultAAD) {
+			if logger != nil {
+				logger.Warn("parser result AAD failed", "audit_id", audit.AuditID, "error_code", "parsed_json_aad_failed")
+			}
+			result.Status = StatusError
+			result.ErrorCode = "parsed_json_aad_failed"
+		} else if err != nil {
+			if logger != nil {
+				logger.Warn("parser result encryption failed", "audit_id", audit.AuditID, "error_code", "parsed_json_encryption_failed")
+			}
+			result.Status = StatusError
+			result.ErrorCode = "parsed_json_encryption_failed"
+		}
+		if generatedPlaintext {
+			clear(plaintext)
+		}
 	}
 	storageResult := storage.ParsedResult{
 		AuditID:            audit.AuditID,
@@ -763,9 +1214,9 @@ func (worker *Worker) persistResult(ctx context.Context, audit storage.ParserAud
 		ToolCallCount:      cloneInt(result.ToolCallCount),
 		HasToolCall:        cloneBool(result.HasToolCall),
 		ParsedJSONEnc:      encrypted,
-		ParsedAtNS:         worker.now().UnixNano(),
+		ParsedAtNS:         now().UnixNano(),
 	}
-	return result.Status, worker.store.SaveParsedAudit(ctx, storage.ParsedAudit{Result: storageResult, Turn: prepared})
+	return storageResult, result.Status
 }
 
 // PartialResponseMessagesKey is the parsed_json_enc key under which an audit
@@ -775,13 +1226,44 @@ func (worker *Worker) persistResult(ctx context.Context, audit storage.ParserAud
 const PartialResponseMessagesKey = "partial_response_messages"
 
 // parsedResultPlaintext is the plaintext of parsed_json_enc. Without a turn
-// it holds the whole parsed conversation as the fallback copy. With a turn
-// the conversation is rebuilt from the turn and not stored again, except for
-// what a turn without a response (response layout none) cannot rebuild: the
-// response-phase messages of the conversation, kept on their own under
-// PartialResponseMessagesKey. A turn with no captured response has none, and
-// stores nothing more.
+// it holds the whole parsed conversation as the fallback copy. With a verified
+// turn that owns the full conversation (or a request-only turn with no
+// response-phase messages), all summary fields live in typed columns and the
+// conversation is rebuilt from the turn graph, so parsedResultPlaintext returns
+// nil and parsed_json_enc stays NULL. Only a request-only turn whose response
+// produced response-phase messages keeps them under PartialResponseMessagesKey.
 func parsedResultPlaintext(result Result, prepared *auditmodel.PreparedTurn) ([]byte, bool) {
+	if prepared != nil {
+		if prepared.ResponseLayout != auditmodel.LayoutNone {
+			return nil, false
+		}
+		if result.Conversation == nil {
+			return nil, false
+		}
+		messages := responseMessages(result.Conversation)
+		if len(messages) == 0 {
+			return nil, false
+		}
+		plaintext := result.ParsedJSON
+		generated := false
+		if len(plaintext) == 0 {
+			plaintext, _ = json.Marshal(compactResultJSON(result))
+			generated = true
+		}
+		var envelope map[string]any
+		if err := json.Unmarshal(plaintext, &envelope); err != nil || envelope == nil {
+			envelope = make(map[string]any)
+		}
+		envelope[PartialResponseMessagesKey] = messages
+		encoded, err := json.Marshal(envelope)
+		if err != nil {
+			return plaintext, generated
+		}
+		if generated {
+			clear(plaintext)
+		}
+		return encoded, true
+	}
 	plaintext := result.ParsedJSON
 	generated := false
 	if len(plaintext) == 0 {
@@ -791,22 +1273,11 @@ func parsedResultPlaintext(result Result, prepared *auditmodel.PreparedTurn) ([]
 	if result.Conversation == nil {
 		return plaintext, generated
 	}
-	key, value := "conversation", any(result.Conversation)
-	if prepared != nil {
-		if prepared.ResponseLayout != auditmodel.LayoutNone {
-			return plaintext, generated
-		}
-		messages := responseMessages(result.Conversation)
-		if len(messages) == 0 {
-			return plaintext, generated
-		}
-		key, value = PartialResponseMessagesKey, messages
-	}
 	var envelope map[string]any
 	if err := json.Unmarshal(plaintext, &envelope); err != nil || envelope == nil {
 		envelope = make(map[string]any)
 	}
-	envelope[key] = value
+	envelope["conversation"] = result.Conversation
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
 		return plaintext, generated

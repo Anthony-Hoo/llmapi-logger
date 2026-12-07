@@ -29,10 +29,11 @@ var derivedMigrations = []struct {
 	{6, "migrations/006_turns_created_idx.sql"},
 	{7, "migrations/007_header_block.sql"},
 	{8, "migrations/008_archive_catalog.sql"},
+	{9, "migrations/009_storage_v3.sql"},
 }
 
 // latestSchemaVersion is the newest version this binary understands.
-const latestSchemaVersion = 8
+const latestSchemaVersion = 9
 
 var errSchemaTooNew = errors.New("postgres: schema is newer than supported")
 

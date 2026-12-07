@@ -44,10 +44,7 @@ func (store *Store) SaveProjectIdentity(ctx context.Context, row storage.Project
 	if err := validateProjectIdentityRow(row); err != nil {
 		return err
 	}
-	owned := cloneProjectIdentityRow(row)
-	return store.submitOrg(ctx, func(transaction dbTransaction) error {
-		return saveProjectIdentity(transaction, owned)
-	})
+	return store.SaveProjectIdentityBatch(ctx, []storage.ProjectIdentityRow{row})
 }
 
 func validateProjectIdentityRow(row storage.ProjectIdentityRow) error {

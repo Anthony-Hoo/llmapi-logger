@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"sort"
 	"strconv"
 
 	"llmapi-logger/internal/archive"
 	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/bodycodec"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/orgreport"
 	"llmapi-logger/internal/query"
@@ -124,7 +126,19 @@ type ArchiveSnapshot struct {
 	// openAuditColumns.
 	pendingURI       []byte
 	pendingUserAgent []byte
-	closed           bool
+	// Inline response envelopes seen on v3 turns in this snapshot, keyed by
+	// raw 32-byte object_hash string, so ContentObject(hash) can serve them
+	// without querying content_objects.
+	inlineEnvelopes map[string]inlineArchiveEnvelope
+	closed          bool
+}
+
+type inlineArchiveEnvelope struct {
+	hash      []byte
+	compCode  int16
+	plainLen  int32
+	dataEnc   []byte
+	createdAt int64
 }
 
 // archiveVerifiedLimit bounds the verified-object sets; past it they are
@@ -400,23 +414,32 @@ func (snapshot *ArchiveSnapshot) Export(auditID string, revision int64) (*Archiv
 	if record.IntegrityEvents, err = snapshot.reverifyArchiveEvents(auditID, turnRow != nil); err != nil {
 		return nil, err
 	}
-	if err := snapshot.openAuditColumns(auditID, record); err != nil {
-		return nil, err
-	}
-	if err := snapshot.readStages(auditID, record); err != nil {
-		return nil, err
-	}
-	if err := snapshot.readHeaders(auditID, record); err != nil {
-		return nil, err
-	}
-	if record.Bodies, err = readBodies(snapshot.ctx, snapshot.tx, auditID); err != nil {
-		return nil, err
-	}
-	if err := snapshot.readRawChunks(auditID, record); err != nil {
-		return nil, err
-	}
-	if err := snapshot.readTimelines(auditID, record); err != nil {
-		return nil, err
+	if record.Audit.CaptureVersion == CaptureVersion3 {
+		if err := snapshot.readCaptureV3(auditID, record); err != nil {
+			return nil, err
+		}
+		if err := snapshot.readRawChunks(auditID, record); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := snapshot.openAuditColumns(auditID, record); err != nil {
+			return nil, err
+		}
+		if err := snapshot.readStages(auditID, record); err != nil {
+			return nil, err
+		}
+		if err := snapshot.readHeaders(auditID, record); err != nil {
+			return nil, err
+		}
+		if record.Bodies, err = readBodies(snapshot.ctx, snapshot.tx, auditID); err != nil {
+			return nil, err
+		}
+		if err := snapshot.readRawChunks(auditID, record); err != nil {
+			return nil, err
+		}
+		if err := snapshot.readTimelines(auditID, record); err != nil {
+			return nil, err
+		}
 	}
 	if err := snapshot.readParsedResult(auditID, record); err != nil {
 		return nil, err
@@ -842,6 +865,131 @@ FROM token_links WHERE audit_id = $1`, auditID).Scan(&link.NewAPIUserID, &link.U
 	return nil
 }
 
+// readCaptureV3 unpacks a capture version 3 audit's audit_capture_blocks row
+// into the exact same archive.Record fields (RequestURI, UserAgent, Stages,
+// Headers, Bodies, Timelines) as capture version 2.
+func (snapshot *ArchiveSnapshot) readCaptureV3(auditID string, record *archive.Record) error {
+	userAgentEnc := snapshot.pendingUserAgent
+	snapshot.pendingURI, snapshot.pendingUserAgent = nil, nil
+	if userAgentEnc != nil {
+		values, err := headerblock.OpenUserAgent(snapshot.cipher, auditID, userAgentEnc)
+		if err != nil {
+			return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+		}
+		if values == nil {
+			values = []string{}
+		}
+		record.Audit.UserAgent = archive.ProjectUserAgent(snapshot.fingerprinter, values)
+	}
+	block, err := readCaptureBlock(snapshot.ctx, snapshot.tx, auditID)
+	if err != nil {
+		return err
+	}
+	if block == nil {
+		return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+	}
+	meta, err := captureblock.DecodeMeta(auditID, record.Audit.StartedAtNS, block.MetaBin)
+	if err != nil {
+		return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+	}
+	record.Stages = make([]archive.Stage, 0, len(meta.Stages))
+	for _, st := range meta.Stages {
+		record.Stages = append(record.Stages, archive.Stage{
+			HTTPStage:       st.ToHTTPStage(auditID),
+			ContentType:     cloneString(st.ContentType),
+			ContentEncoding: cloneString(st.ContentEncoding),
+		})
+	}
+	if meta.Bodies != nil {
+		record.Bodies = meta.Bodies
+	} else {
+		record.Bodies = []storage.BodyStream{}
+	}
+	if len(block.SealedEnc) > 0 {
+		uri, stages, err := captureblock.OpenHeadersAndURI(snapshot.cipher, auditID, block.SealedComp, block.SealedLen, block.SealedEnc)
+		if err != nil {
+			return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+		}
+		if uri != nil {
+			record.Audit.RequestURI = archive.ProjectRequestURI(snapshot.fingerprinter, uri)
+			clear(uri)
+		} else {
+			record.Audit.RequestURI = archive.RequestURI{Path: record.Audit.Path, Segments: []archive.QuerySegment{}}
+		}
+		var flat []headerblock.Value
+		for _, st := range stages {
+			for _, field := range st.Headers {
+				for idx, val := range field.Values {
+					flat = append(flat, headerblock.Value{Stage: st.Name, Kind: HeaderKindHeader, Name: field.Name, ValueIndex: idx, Value: val})
+				}
+			}
+			for _, field := range st.Trailers {
+				for idx, val := range field.Values {
+					flat = append(flat, headerblock.Value{Stage: st.Name, Kind: HeaderKindTrailer, Name: field.Name, ValueIndex: idx, Value: val})
+				}
+			}
+		}
+		record.Headers = archive.Headers{
+			CaptureVersion: record.Audit.CaptureVersion,
+			BlockPresent:   true,
+			BlockStages:    headerblock.StageNames(stages),
+			Values:         archive.ProjectHeaders(snapshot.fingerprinter, flat),
+		}
+		for _, v := range flat {
+			clear(v.Value)
+		}
+	} else {
+		record.Audit.RequestURI = archive.RequestURI{Path: record.Audit.Path, Segments: []archive.QuerySegment{}}
+		record.Headers = archive.Headers{CaptureVersion: record.Audit.CaptureVersion, Values: []archive.HeaderValue{}}
+	}
+
+	record.Timelines = make([]archive.Timeline, 0, len(meta.Timelines))
+	if len(meta.Timelines) == 1 && block.TimelineComp != nil && block.TimelineLen != nil && len(block.TimelineEnc) > 0 {
+		tl := meta.Timelines[0]
+		plain, err := captureblock.OpenTimeline(snapshot.cipher, auditID, tl.Stage, *block.TimelineComp, *block.TimelineLen, block.TimelineEnc)
+		if err != nil {
+			return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+		}
+		if plain == nil {
+			plain = []byte{}
+		}
+		record.Timelines = append(record.Timelines, archive.Timeline{
+			Stage:           tl.Stage,
+			EventCount:      tl.EventCount,
+			FirstEventAtNS:  cloneInt64(tl.FirstEventAtNS),
+			LastEventAtNS:   cloneInt64(tl.LastEventAtNS),
+			Complete:        tl.Complete,
+			PlaintextLength: int64(len(plain)),
+			Plaintext:       plain,
+		})
+	} else if len(meta.Timelines) > 1 && block.TimelineComp != nil && block.TimelineLen != nil && len(block.TimelineEnc) > 0 {
+		opened, err := captureblock.OpenTimelines(snapshot.cipher, auditID, *block.TimelineComp, *block.TimelineLen, block.TimelineEnc)
+		if err != nil {
+			return snapshot.memberFailure(auditID, ArchiveReasonDecrypt, nil)
+		}
+		byStage := make(map[string][]byte, len(opened))
+		for _, o := range opened {
+			byStage[o.Stage] = o.Raw
+		}
+		for _, tl := range meta.Timelines {
+			plain := byStage[tl.Stage]
+			if plain == nil {
+				plain = []byte{}
+			}
+			record.Timelines = append(record.Timelines, archive.Timeline{
+				Stage:           tl.Stage,
+				EventCount:      tl.EventCount,
+				FirstEventAtNS:  cloneInt64(tl.FirstEventAtNS),
+				LastEventAtNS:   cloneInt64(tl.LastEventAtNS),
+				Complete:        tl.Complete,
+				PlaintextLength: int64(len(plain)),
+				Plaintext:       plain,
+			})
+		}
+	}
+	return nil
+}
+
 func (snapshot *ArchiveSnapshot) readTurnRow(auditID string) (*archive.TurnRow, error) {
 	var row archive.TurnRow
 	var parent, previous, response sql.NullString
@@ -875,12 +1023,65 @@ FROM turns WHERE audit_id = $1`, auditID).Scan(&row.TurnID, &row.ConversationID,
 // response items, and every object, binary and reference row the turn
 // reaches, each object and binary decrypted and checked once per snapshot.
 func (snapshot *ArchiveSnapshot) readTurn(auditID string, row archive.TurnRow, record *archive.Record) error {
-	turn := &archive.Turn{Row: row, Context: archive.RequestContext{Form: archive.ContextDelta}}
-	ops, err := snapshot.readContextOps(row.TurnID)
-	if err != nil {
-		return err
+	var refsBin, respEnvEnc []byte
+	var respEnvComp, respEnvLen sql.NullInt64
+	if err := snapshot.tx.QueryRowContext(snapshot.ctx, `
+SELECT refs_bin, response_envelope_comp, response_envelope_len, response_envelope_enc
+FROM turns WHERE turn_id = $1`, row.TurnID).Scan(&refsBin, &respEnvComp, &respEnvLen, &respEnvEnc); err != nil {
+		return fmt.Errorf("postgres archive: read v3 turn columns: %w", err)
 	}
-	turn.Context.Ops = ops
+	inlineResp := respEnvComp.Valid && respEnvLen.Valid && len(respEnvEnc) > 0
+	if inlineResp {
+		if snapshot.inlineEnvelopes == nil {
+			snapshot.inlineEnvelopes = make(map[string]inlineArchiveEnvelope)
+		}
+		snapshot.inlineEnvelopes[string(row.ResponseEnvelopeHash)] = inlineArchiveEnvelope{
+			hash:      cloneBytes(row.ResponseEnvelopeHash),
+			compCode:  int16(respEnvComp.Int64),
+			plainLen:  int32(respEnvLen.Int64),
+			dataEnc:   cloneBytes(respEnvEnc),
+			createdAt: row.CreatedAtNS,
+		}
+	}
+
+	turn := &archive.Turn{Row: row, Context: archive.RequestContext{Form: archive.ContextDelta}}
+	if len(refsBin) > 0 {
+		decodedOps, decodedResp, err := auditmodel.DecodeTurnRefsWithLimit(refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+		if err != nil {
+			return snapshot.memberFailure(auditID, ArchiveReasonTurnGraph, err)
+		}
+		ops := make([]archive.ContextOp, 0, len(decodedOps))
+		for idx, op := range decodedOps {
+			item := archive.ContextOp{OpIndex: int64(idx), Operation: op.Operation, ItemCount: int64(op.Count)}
+			if op.Ref != nil {
+				s := op.Ref.Slot
+				item.Slot = &s
+				item.ObjectHash = cloneBytes(op.Ref.ObjectHash)
+				item.SemanticHash = cloneBytes(op.Ref.SemanticHash)
+			}
+			ops = append(ops, item)
+		}
+		turn.Context.Ops = ops
+		items := make([]archive.ResponseItem, 0, len(decodedResp))
+		for idx, ref := range decodedResp {
+			items = append(items, archive.ResponseItem{
+				Ordinal:      int64(idx),
+				Slot:         ref.Slot,
+				ObjectHash:   cloneBytes(ref.ObjectHash),
+				SemanticHash: cloneBytes(ref.SemanticHash),
+			})
+		}
+		turn.ResponseItems = items
+	} else {
+		ops, err := snapshot.readContextOps(row.TurnID)
+		if err != nil {
+			return err
+		}
+		turn.Context.Ops = ops
+		if turn.ResponseItems, err = snapshot.readResponseItems(row.TurnID); err != nil {
+			return err
+		}
+	}
 	refs, err := loadRequestRefs(snapshot.tx, row.TurnID, snapshot.refs, make(map[string]bool))
 	if err != nil {
 		return snapshot.memberFailure(auditID, ArchiveReasonTurnGraph, err)
@@ -889,16 +1090,16 @@ func (snapshot *ArchiveSnapshot) readTurn(auditID string, row archive.TurnRow, r
 		refs = []auditmodel.ObjectRef{}
 	}
 	turn.RequestRefs = refs
-	if turn.ResponseItems, err = snapshot.readResponseItems(row.TurnID); err != nil {
-		return err
-	}
 	responseRefs := turn.ResponseRefs()
 	if int64(len(refs)) != row.RequestItemCount || int64(len(responseRefs)) != row.ResponseItemCount ||
 		!auditmodel.EqualHash(auditmodel.SequenceHash(refs), row.RequestSequenceHash) ||
 		!auditmodel.EqualHash(auditmodel.SequenceHash(responseRefs), row.ResponseSequenceHash) {
 		return snapshot.memberFailure(auditID, ArchiveReasonTurnGraph, nil)
 	}
-	hashes := [][]byte{row.RequestEnvelopeHash, row.ResponseEnvelopeHash}
+	hashes := [][]byte{row.RequestEnvelopeHash}
+	if !inlineResp {
+		hashes = append(hashes, row.ResponseEnvelopeHash)
+	}
 	for _, ref := range refs {
 		hashes = append(hashes, ref.ObjectHash)
 	}
@@ -911,6 +1112,15 @@ func (snapshot *ArchiveSnapshot) readTurn(auditID string, row archive.TurnRow, r
 	}
 	if len(turn.Objects) != len(unique) {
 		return snapshot.memberFailure(auditID, ArchiveReasonTurnGraph, nil)
+	}
+	if inlineResp {
+		turn.Objects = append(turn.Objects, archive.ObjectMeta{
+			Hash:            cloneBytes(row.ResponseEnvelopeHash),
+			SemanticHash:    cloneBytes(row.ResponseEnvelopeHash),
+			Kind:            "response_envelope",
+			PlaintextLength: respEnvLen.Int64,
+		})
+		sort.Slice(turn.Objects, func(i, j int) bool { return bytes.Compare(turn.Objects[i].Hash, turn.Objects[j].Hash) < 0 })
 	}
 	semantic := make(map[string][]byte, len(turn.Objects))
 	for _, object := range turn.Objects {
@@ -1289,6 +1499,33 @@ func checkArchiveTimelines(record *archive.Record) error {
 // --- bundle.Payloads ---
 
 func (snapshot *ArchiveSnapshot) openContentObject(hash []byte) (archive.ContentObject, error) {
+	if env, ok := snapshot.inlineEnvelopes[string(hash)]; ok {
+		compName, err := bodycodec.CompressionName(env.compCode)
+		if err != nil {
+			return archive.ContentObject{}, auditmodel.ErrIntegrity
+		}
+		stored := auditmodel.StoredContent{
+			Hash:            env.hash,
+			SemanticHash:    env.hash,
+			Kind:            "response_envelope",
+			Compression:     compName,
+			PlaintextLength: int64(env.plainLen),
+			EncodedLength:   0,
+			DataEnc:         env.dataEnc,
+		}
+		data, err := auditmodel.OpenContent(snapshot.cipher, stored)
+		if err != nil {
+			return archive.ContentObject{}, auditmodel.ErrIntegrity
+		}
+		return archive.ContentObject{
+			Hash:            cloneBytes(env.hash),
+			SemanticHash:    cloneBytes(env.hash),
+			Kind:            "response_envelope",
+			PlaintextLength: int64(env.plainLen),
+			CreatedAtNS:     env.createdAt,
+			Data:            data,
+		}, nil
+	}
 	var stored auditmodel.StoredContent
 	var created int64
 	err := snapshot.tx.QueryRowContext(snapshot.ctx, `

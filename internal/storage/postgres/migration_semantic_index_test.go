@@ -70,7 +70,7 @@ func requireVersions(t *testing.T, got []int, want ...int) {
 
 func TestFreshStoreHasNoSemanticIndex(t *testing.T) {
 	store, _ := openTestStore(t)
-	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if semanticIndexExists(t, store.readerDB) {
 		t.Fatal("content_objects_semantic_idx survived migration 5")
 	}
@@ -95,7 +95,7 @@ func TestMigrationFiveUpgradesVersionFourDatabase(t *testing.T) {
 
 	// The documented rollbacks, 008, 007, 006 and then 005, leave exactly the
 	// version 4 state.
-	for _, rollback := range []string{rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL, rollbackToSchemaFiveSQL, rollbackToSchemaFourSQL} {
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL, rollbackToSchemaFiveSQL, rollbackToSchemaFourSQL} {
 		if _, err := admin.ExecContext(ctx, rollback); err != nil {
 			t.Fatalf("documented rollback SQL: %v", err)
 		}
@@ -112,13 +112,13 @@ func TestMigrationFiveUpgradesVersionFourDatabase(t *testing.T) {
 	if err := upgraded.Close(); err != nil {
 		t.Fatal(err)
 	}
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if semanticIndexExists(t, admin) {
 		t.Fatal("upgrade from version 4 kept content_objects_semantic_idx")
 	}
 
 	// A version 4 database whose index an operator already dropped by hand.
-	for _, rollback := range []string{rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL, rollbackToSchemaFiveSQL} {
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL, rollbackToSchemaFiveSQL} {
 		if _, err := admin.ExecContext(ctx, rollback); err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestMigrationFiveUpgradesVersionFourDatabase(t *testing.T) {
 	if err := upgraded.Close(); err != nil {
 		t.Fatal(err)
 	}
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 }
 
 func TestMigrationFiveIsIdempotent(t *testing.T) {
@@ -165,7 +165,7 @@ func TestMigrationFiveIsIdempotent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if semanticIndexExists(t, admin) {
 		t.Fatal("index reappeared")
 	}
@@ -178,12 +178,12 @@ func TestOlderSchemaCheckRejectsNewerDatabase(t *testing.T) {
 	if err := store.readerDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 8 {
+	if version != 9 {
 		t.Fatalf("fresh store version = %d", version)
 	}
-	// Binaries from before migrations 8, 7, 6 and 5 understand versions 7, 6,
+	// Binaries from before migrations 9, 8, 7, 6 and 5 understand versions 8, 7, 6,
 	// 5 and 4 only.
-	for _, older := range []int{7, 6, 5, 4} {
+	for _, older := range []int{8, 7, 6, 5, 4} {
 		if err := requireSupportedSchema(version, older); !errors.Is(err, errSchemaTooNew) {
 			t.Fatalf("version %d binary accepted a version %d database: %v", older, version, err)
 		}
@@ -268,7 +268,7 @@ func TestImportBaselineKeepsVersionOneIndexesUntilStoreOpens(t *testing.T) {
 		t.Fatalf("open imported baseline: %v", err)
 	}
 	defer store.Close()
-	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if semanticIndexExists(t, store.readerDB) {
 		t.Fatal("first open of an import target kept the index")
 	}

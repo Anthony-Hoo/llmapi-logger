@@ -48,7 +48,7 @@ func TestIntegrityChainCoversCaptureAndSemanticGraph(t *testing.T) {
 		RequestEnvelope: map[string]any{"model": "model-example"}, ResponseEnvelope: nil,
 		RequestItems:     []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: message}},
 		RequestOriginal:  map[string]any{"model": "model-example", "messages": []any{message}},
-		ResponseOriginal: nil, CreatedAtNS: 3,
+		ResponseOriginal: nil, CreatedAtNS: 3, UseLegacyGZIP: true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)
@@ -248,6 +248,7 @@ func saveIntegrityChainTurn(t *testing.T, store *Store, cipher security.Cipher, 
 		RequestOriginal:    map[string]any{"model": "model-example", "items": requestValues},
 		ResponseOriginal:   map[string]any{"id": responseID, "items": responseValues},
 		PreviousResponseID: previousResponseID, ResponseID: responseID, CreatedAtNS: createdAtNS + 2,
+		UseLegacyGZIP:      true,
 	}, cipher)
 	if err != nil {
 		t.Fatalf("prepare %s: %v", auditID, err)

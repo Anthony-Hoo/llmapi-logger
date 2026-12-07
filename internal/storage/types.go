@@ -41,6 +41,9 @@ const RetentionMetadata = "metadata"
 const RetentionFull = "full"
 const ChunkCompressionNone = "none"
 const ChunkCompressionGZIP = "gzip"
+const ChunkCompressionZSTD = "zstd"
+const ChunkCompressionZSTDH1 = "zstd_h1"
+const ChunkCompressionZSTDJ1 = "zstd_j1"
 const GapReasonDBUnavailable = "db_unavailable"
 const GapReasonQueueFull = "queue_full"
 const GapReasonEncryption = "encryption_error"
@@ -72,12 +75,21 @@ var ErrWriteBatchFailed = errors.New("audit writer batch failed")
 
 // Capture versions of audit_records.capture_version. Version 1 stores Header
 // values as per-value http_headers rows; version 2 stores one encrypted header
-// block per audit, user_agent_enc and the stage content columns. Zero in a
-// write input means version 1, the column default.
+// block per audit, user_agent_enc and the stage content columns; version 3
+// stores one compact audit_capture_blocks row (unencrypted meta_bin, sealed
+// headers+URI, independently sealed timeline) and uses audit_inflight for
+// in-flight strict admission so audit_records is write-once immutable. Zero in
+// a write input means version 1, the column default.
 const (
 	CaptureVersion1 = 1
 	CaptureVersion2 = 2
+	CaptureVersion3 = 3
 )
+
+// DefaultInlineResponseEnvelopeMaxBytes is the ciphertext size limit below
+// which v3 turns store response_envelope_enc inline in turns rather than as a
+// separate content_objects row.
+const DefaultInlineResponseEnvelopeMaxBytes = 8192
 
 // HeaderBlockMaxPlaintextLength bounds the decoded header block of one audit.
 const HeaderBlockMaxPlaintextLength = 64 << 20
@@ -168,17 +180,49 @@ type StageContent struct {
 }
 
 // AuditCommit is the final write at Finish. BeginAudit has already written the
-// audit row.
+// audit row (or audit_inflight row for capture version 3).
 type AuditCommit struct {
 	Finish         AuditFinish
 	CaptureVersion int           // must equal the value on the audit row
-	Stages         []StageCommit // every stage that was reached, in stage order
+	Stages         []StageCommit // every stage that was reached, in stage order (v1/v2)
 	Headers        []HTTPHeader  // version 1 only: groups no checkpoint wrote
 	HeaderBlock    *HeaderBlock  // version 2 only: the full block; nil when unchanged since the last checkpoint
+	CaptureBlock   *CaptureBlock // version 3 only: single-row audit_capture_blocks payload
+	Record         *AuditRecord  // version 3 only: full immutable AuditRecord written once at commit
 	Chunks         ChunkSource   // owning chunks no checkpoint wrote
 	DedupInDB      [2]bool       // request pair, response pair: merge in the database as legacy does
 	FinalAttempt   bool          // the last retry
 	PayloadBytes   int64
+}
+
+// CaptureBlock is the single-row capture version 3 storage block
+// (audit_capture_blocks). MetaBin holds unencrypted stage/body/timeline
+// operational metadata; SealedEnc holds the AES-256-GCM sealed headers+URI;
+// TimelineEnc optionally holds the independently sealed SSE timeline(s).
+type CaptureBlock struct {
+	MetaBin      []byte
+	SealedComp   int16
+	SealedLen    int32
+	SealedEnc    []byte
+	TimelineComp *int16
+	TimelineLen  *int32
+	TimelineEnc  []byte
+}
+
+// CommitAndFinalize atomically persists a completed capture version 3 audit
+// together with its capture block, optional retained raw body chunks (for
+// abnormal records only), optional parsed summary + verified turn graph, and a
+// single audit_finalized (or capture_finalized when Parsed is nil) integrity
+// event in one database operation.
+type CommitAndFinalize struct {
+	Record                         AuditRecord
+	Finish                         AuditFinish
+	CaptureBlock                   CaptureBlock
+	Chunks                         ChunkSource
+	Parsed                         *ParsedAudit
+	FinalAttempt                   bool
+	PayloadBytes                   int64
+	InlineResponseEnvelopeMaxBytes int
 }
 
 // StageCommit is the final state of one stage at CommitAudit.
@@ -450,8 +494,11 @@ type Snapshot struct {
 	Bodies  []BodyStream
 	Chunks  []BodyChunk
 	// HeaderBlock is the stored header block of a version 2 audit, nil for
-	// version 1.
+	// version 1 or 3.
 	HeaderBlock *HeaderBlock
+	// CaptureBlock is the stored capture block of a version 3 audit, nil for
+	// version 1 or 2.
+	CaptureBlock *CaptureBlock
 }
 
 func (record *AuditRecord) Defaults() {

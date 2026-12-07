@@ -68,6 +68,7 @@ func compareRuns(t *testing.T, unified *eqRun, delta func(map[string][]eqRow)) m
 	if delta != nil {
 		delta(legacyDump)
 	}
+	normalizeToolsV2OracleDiff(legacyDump, unifiedDump)
 	if diffs := diffEqDumps(legacyDump, unifiedDump); len(diffs) != 0 {
 		t.Fatalf("rows differ:\n%s", strings.Join(diffs[:min(len(diffs), 30)], "\n"))
 	}

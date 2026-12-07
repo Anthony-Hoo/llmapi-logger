@@ -335,15 +335,16 @@ event_mac = HMAC-SHA-256(完整性密钥,
 
 `previous_mac` 为 `null` 时按空字节串计（只有整个数据库的第一个事件如此）。载荷摘要绑定的是热库里的密文，从归档的明文算不出来；所以核对 MAC 证明的是事件本身是真的，“归档时这些明文对应的行通过了事件复核”由清单签名表达（§14.3）。
 
-### 8.12 两种采集版本与旧形态
+### 8.12 三种采集版本与旧形态
 
-| 热库里 | 归档里 |
+| 热库里 | 归档里（格式版本 1 保持冻结不变） |
 | --- | --- |
 | 采集版本 1：每个 Header 值一行，`user_agent_enc` 为 NULL，阶段的两个内容头列为 NULL | `headers.capture_version = "1"`、`block_present: false`、`block_stages: null`；`audit_records.user_agent: null`；`http_stages[].content_type`、`content_encoding` 为 `null` |
 | 采集版本 2：一个 Header 块、`user_agent_enc`、两个内容头列 | `headers.capture_version = "2"`，块的段集合；`user_agent` 是投影值数组或 `null`；两列原样 |
-| `parsed_json_enc` 是明文 JSON 或 gzip 流 | 都写解压后的 JSON |
+| 采集版本 3（迁移 009）：单行 `audit_capture_blocks`、`turns.refs_bin`、可选内联 `turns.response_envelope_enc`、`audit_finalized` 完整性事件 | 导出快照自动解包为与格式版本 1 完全一致的结构：`headers.capture_version = "3"`，`audit_capture_blocks` 展开成 `http_stages`、`headers`、`body_streams`、`stream_timelines` 与投影后的 `audit_records.request_uri`；`turns.refs_bin` 展开成标准 `turn.request_context` 与 `turn.response_items`；内联响应 envelope 展开成标准 `objects:content_object` 条目；`audit_finalized` 原样抄录进 `integrity_events` 并以完整性密钥核对 MAC |
+| `parsed_json_enc` 是明文 JSON 或压缩流 | 都写解压后的 JSON |
 | 没有轮次的旧记录（会话在 `parsed_json_enc` 里，raw 为 `full`） | `turn: null`，`parsed_json` 带会话，raw 块进对象文件 |
-| 旧的 OpenAI 流式 layout、紧凑 SSE layout | layout 名与对象原样照抄；装配和重建由 `internal/auditmodel` 与 `internal/parser/builtin` 完成（读取工具也要用它们） |
+| 旧的 OpenAI 流式 layout、紧凑 SSE layout 与 `.tools.v2` 布局 | layout 名与对象原样照抄；装配和重建由 `internal/auditmodel` 与 `internal/parser/builtin` 完成（读取工具也要用它们） |
 
 ## 9. 请求上下文与物化
 
@@ -813,6 +814,10 @@ N( I(first_id) I(last_id) I(count) )                  ; gaps
 | `turns` | `previous_response_id` | 归档，进摘要 | `turn.turns.previous_response_id` |  |
 | `turns` | `response_id` | 归档，进摘要 | `turn.turns.response_id` |  |
 | `turns` | `created_at_ns` | 归档，进摘要 | `turn.turns.created_at_ns` |  |
+| `turns` | `refs_bin` | 不归档 |  | packed storage v3 encoding of turn_context_ops and turn_response_items; the decoded ops and response items are archived |
+| `turns` | `response_envelope_comp` | 不归档 |  | inline storage v3 encoding of small response_envelope objects; the decoded content object is archived |
+| `turns` | `response_envelope_len` | 不归档 |  | inline storage v3 encoding of small response_envelope objects; the decoded content object is archived |
+| `turns` | `response_envelope_enc` | 不归档 |  | inline storage v3 encoding of small response_envelope objects; the decoded content object is archived |
 | `turn_context_ops` | `turn_id` | 归档，不进摘要 | `turn.turns.turn_id` | key column given by the enclosing record |
 | `turn_context_ops` | `op_index` | 归档，不进摘要 | `turn.request_context.ops[].op_index` | archived only in the delta request context; the digest covers the materialised refs instead (Q6) |
 | `turn_context_ops` | `operation` | 归档，不进摘要 | `turn.request_context.ops[].operation` | archived only in the delta request context; the digest covers the materialised refs instead (Q6) |
@@ -838,6 +843,7 @@ N( I(first_id) I(last_id) I(count) )                  ; gaps
 | `content_objects` | `encoded_length` | 不归档 |  | storage encoding of the ciphertext container; the plaintext and its length are archived |
 | `content_objects` | `data_enc` | 归档，不进摘要 | `objects:content_object.data` | bound by object_hash, its content address |
 | `content_objects` | `created_at_ns` | 归档，不进摘要 | `objects:content_object.created_at_ns` | first write time, shared by every audit that references the object |
+| `content_objects` | `v3_ref_count` | 不归档 |  | internal storage v3 reference counter for content_objects GC; not a property of one audit |
 | `binary_objects` | `binary_hash` | 归档，进摘要 | `turn.binaries[].binary_hash` |  |
 | `binary_objects` | `media_type` | 归档，进摘要 | `turn.binaries[].media_type` |  |
 | `binary_objects` | `compression` | 不归档 |  | storage encoding of the ciphertext container; the plaintext and its length are archived |
@@ -880,7 +886,7 @@ N( I(first_id) I(last_id) I(count) )                  ; gaps
 | `audit_gaps` | `detail` | 归档，不进摘要 | `gaps:gap.detail` |  |
 | `audit_gaps` | `created_at_ns` | 归档，不进摘要 | `gaps:gap.created_at_ns` |  |
 
-清单的 `tables` 就是这张表里不是“不归档”的列，按表分组、按表中的顺序（§14.1）。
+清单的 `tables` 就是这张表里不是“不归档”的列，按表分组、按表中的顺序（§14.1）。迁移 009 新增的 `audit_capture_blocks` 属于替代存储表示表（`AlternateStorageTables`，由 `CheckSchema` 逐列核对，导出时解包至上表既有字段而不改变格式版本 1 的 `ManifestTables`）；`audit_inflight` 仅保存在途未终结请求，归档只处理已终结记录，因此不进归档。冻结夹具 `internal/archive/testdata/frozen/v1/` 保持完全不变。
 
 ## 16. 核对流程
 

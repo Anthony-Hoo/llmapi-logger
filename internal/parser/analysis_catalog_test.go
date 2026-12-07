@@ -539,6 +539,9 @@ func compactAnalysisDump(tree any) {
 		return
 	}
 	delete(input, "AuditID")
+	delete(input, "RequestRoot")
+	delete(input, "ResponseRoot")
+	delete(input, "SkipResponseReparse")
 	conv, _ := input["Conversation"].(map[string]any)
 	messages, _ := conv["messages"].([]any)
 	for index, value := range messages {

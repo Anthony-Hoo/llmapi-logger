@@ -33,6 +33,7 @@ import (
 	"llmapi-logger/internal/archivecli"
 	"llmapi-logger/internal/audit"
 	"llmapi-logger/internal/audit/staging"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/interceptor"
 	"llmapi-logger/internal/parser"
@@ -891,6 +892,33 @@ func (rig *archiveRig) sendOne(database *sql.DB, exchange protofixture.Exchange)
 	for {
 		if id == "" {
 			_ = database.QueryRow(`SELECT audit_id FROM body_streams WHERE stage = $1 AND sha256 = $2`, storage.StageRequestReceived, sum[:]).Scan(&id)
+			if id == "" {
+				rows, qErr := database.Query(`SELECT a.audit_id, a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) ORDER BY a.started_at_ns DESC`)
+				if qErr == nil {
+					for rows.Next() {
+						var aid string
+						var started int64
+						var metaBin []byte
+						if rows.Scan(&aid, &started, &metaBin) != nil {
+							continue
+						}
+						meta, decErr := captureblock.DecodeMeta(aid, started, metaBin)
+						if decErr != nil {
+							continue
+						}
+						for _, b := range meta.Bodies {
+							if b.Stage == storage.StageRequestReceived && bytes.Equal(b.SHA256, sum[:]) {
+								id = aid
+								break
+							}
+						}
+						if id != "" {
+							break
+						}
+					}
+					rows.Close()
+				}
+			}
 		}
 		if id != "" {
 			var ended sql.NullInt64

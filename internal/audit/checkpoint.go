@@ -32,36 +32,74 @@ type headerGroup struct {
 	written bool
 }
 
+// availableBeginGrace is how long a capture version 3 session in available mode
+// defers its audit_inflight BeginAudit write before flushing it for crash
+// recovery of long-running streams. Requests finishing within this window skip
+// audit_inflight entirely (zero pre-forward DB RTT, one writer op per audit).
+const availableBeginGrace = time.Second
+
 // beginSession admits a request: the inbound stage is started in memory
 // (snapshot and sealed headers) and written by the same BeginAudit as the
 // audit row.
-func (manager *Manager) beginSession(ctx context.Context, request *http.Request, match routing.Match, record storage.AuditRecord, started time.Time) (*Session, error) {
+func (manager *Manager) beginSession(ctx context.Context, request *http.Request, match routing.Match, record storage.AuditRecord, rawRequestURI []byte, started time.Time) (*Session, error) {
 	session := newSession(manager, ctx, record.AuditID, match.RouteID, started)
 	session.terminalMatcher = streamterminal.MatcherFor(match.Parser)
 	session.identity = storage.ParserAudit{AuditID: record.AuditID, Protocol: record.Protocol, ParserName: record.ParserName, Path: record.Path}
 	stage := session.startStage(storage.StageRequestReceived, request.Proto, request.Method, request.Host, nil, contentLengthPointer(request.ContentLength), request.Header, hasBody(request.Body))
 	session.mu.Lock()
-	inbound := storage.InboundStage{Stage: stageStartValues(session.auditID, stage)}
-	for _, group := range stage.groups {
-		inbound.Headers = append(inbound.Headers, group.rows...)
-	}
-	record.Inbound = &inbound
 	record.CaptureVersion = manager.captureVersion
-	inboundWritten := true
+	isV3 := session.isV3Locked()
+	deferBegin := isV3 && manager.mode == ModeAvailable
+	inboundWritten := false
 	var shape blockShape
-	if session.headerBlockLocked() {
-		// Version 2: the sealed User-Agent and a block with the inbound
-		// stage alone (K items 1 and 8). Without a block the stage is left
-		// to the next write.
-		shape, inboundWritten = session.sealInboundLocked(stage, &record)
-		if !inboundWritten {
-			record.Inbound = nil
+	if isV3 {
+		// Capture version 3: slim BeginAudit writes only to audit_inflight
+		// (no http_stages, no partial http_header_blocks, RequestURIEnc=nil).
+		// Keep APIKeyFPR and UserAgentEnc pre-interceptor.
+		session.requestURI = rawRequestURI
+		session.sealInboundUserAgentLocked(stage, &record)
+		record.Inbound = nil
+		session.beginRecord = record
+		if deferBegin {
+			session.beginDeferred = true
+		}
+	} else {
+		inbound := storage.InboundStage{Stage: stageStartValues(session.auditID, stage)}
+		for _, group := range stage.groups {
+			inbound.Headers = append(inbound.Headers, group.rows...)
+		}
+		record.Inbound = &inbound
+		inboundWritten = true
+		if session.headerBlockLocked() {
+			// Version 2: the sealed User-Agent and a block with the inbound
+			// stage alone (K items 1 and 8). Without a block the stage is left
+			// to the next write.
+			shape, inboundWritten = session.sealInboundLocked(stage, &record)
+			if !inboundWritten {
+				record.Inbound = nil
+			}
 		}
 	}
 	session.mu.Unlock()
+	if deferBegin {
+		if !manager.store.Healthy() {
+			manager.recordGap(storage.GapReasonDBUnavailable)
+			return nil, fmt.Errorf("audit: begin record: %w", ErrUnavailable)
+		}
+		session.mu.Lock()
+		if session.beginDeferred && !session.committing {
+			session.beginTimer = time.AfterFunc(availableBeginGrace, session.flushDeferredBegin)
+		}
+		session.mu.Unlock()
+		if manager.gaps != nil {
+			manager.gaps.trigger()
+		}
+		session.WrapRequestReceived(request)
+		return session, nil
+	}
 	err := manager.store.BeginAudit(ctx, record)
 	switch {
-	case err == nil && !inboundWritten:
+	case err == nil && (isV3 || !inboundWritten):
 	case err == nil:
 		session.mu.Lock()
 		session.markStageWrittenLocked(stage)
@@ -80,6 +118,51 @@ func (manager *Manager) beginSession(ctx context.Context, request *http.Request,
 	}
 	session.WrapRequestReceived(request)
 	return session, nil
+}
+
+// flushDeferredBegin writes the deferred v3 audit_inflight row for a long-running
+// available-mode session. finishV3 cancels the timer and waits on beginWG before
+// committing so BeginAudit can never race after CommitAudit/CommitAndFinalizeAudit.
+func (session *Session) flushDeferredBegin() {
+	session.mu.Lock()
+	if !session.beginDeferred || session.committing {
+		session.mu.Unlock()
+		return
+	}
+	session.beginDeferred = false
+	if session.beginTimer != nil {
+		session.beginTimer.Stop()
+		session.beginTimer = nil
+	}
+	rec := session.beginRecord
+	session.beginWG.Add(1)
+	session.mu.Unlock()
+
+	defer session.beginWG.Done()
+	beginCtx, cancel := context.WithTimeout(session.writeCtx, 5*time.Second)
+	defer cancel()
+	_ = session.store.BeginAudit(beginCtx, rec)
+}
+
+// triggerDeferredBeginLocked starts an async BeginAudit flush under session.mu
+// (used when a chunk spills to local staging so crash recovery sees audit_inflight).
+func (session *Session) triggerDeferredBeginLocked() {
+	if !session.beginDeferred || session.committing {
+		return
+	}
+	session.beginDeferred = false
+	if session.beginTimer != nil {
+		session.beginTimer.Stop()
+		session.beginTimer = nil
+	}
+	rec := session.beginRecord
+	session.beginWG.Add(1)
+	go func() {
+		defer session.beginWG.Done()
+		beginCtx, cancel := context.WithTimeout(session.writeCtx, 5*time.Second)
+		defer cancel()
+		_ = session.store.BeginAudit(beginCtx, rec)
+	}()
 }
 
 // inboundStageNotStored handles a start row committed without its inbound
@@ -153,6 +236,7 @@ func (session *Session) attachUnifiedBodyLocked(stage *stageCapture, body *bodyC
 		if source := session.stages[sourceName]; source != nil && source.body != nil && source.body.unified != nil {
 			body.unified.source = source.body
 			body.unified.borrowing = true
+			body.digestLazy = true
 			source.body.unified.duplicate = body
 		}
 	}
@@ -163,13 +247,17 @@ func (session *Session) attachUnifiedBodyLocked(stage *stageCapture, body *bodyC
 }
 
 // readBodyEnded is checkpoint 1's trigger: the request_sent body ended (EOF,
-// Close or a read error, after its trailers).
+// Close or a read error, after its trailers). Capture version 3 skips mid-flight
+// checkpoints and commits everything atomically at Finish.
 func (session *Session) readBodyEnded(stageName string) {
 	if session == nil || session.manager == nil || stageName != storage.StageRequestSent {
 		return
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.isV3Locked() {
+		return
+	}
 	stage := session.stages[stageName]
 	if session.requestSentEnded || stage == nil || stage.body == nil {
 		return
@@ -181,13 +269,17 @@ func (session *Session) readBodyEnded(stageName string) {
 }
 
 // responseSentStarted is checkpoint 2's trigger: the response headers are
-// being forwarded and the upstream response stage exists.
+// being forwarded and the upstream response stage exists. Capture version 3
+// skips mid-flight checkpoints.
 func (session *Session) responseSentStarted() {
 	if session == nil || session.manager == nil {
 		return
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.isV3Locked() {
+		return
+	}
 	if session.stages[storage.StageResponseReceived] != nil && session.forwardInProgressLocked() {
 		session.checkpointLocked(nil)
 	}
@@ -204,9 +296,11 @@ func (session *Session) forwardInProgressLocked() bool {
 // they belong to when the process stops before checkpoint 1 or the commit.
 // It writes no chunks and no other body row, so the request pair can still
 // be merged at checkpoint 1. When it cannot be enqueued, the next spill of
-// the stage tries again.
+// the stage tries again. On capture version 3, staged chunks remain in the
+// local staging file until Finish commits audit_records + audit_capture_blocks
+// + body_chunks atomically.
 func (session *Session) spillCheckpointLocked(stage *stageCapture) {
-	if session.committing {
+	if session.committing || session.isV3Locked() {
 		return
 	}
 	if session.checkpointLocked(stage) {
@@ -338,7 +432,7 @@ func mergeableNow(source, duplicate *bodyCapture) bool {
 			body.storedLength == body.observedLength && body.unified.open == nil
 	}
 	return ready(source) && ready(duplicate) && source.observedLength == duplicate.observedLength &&
-		bytes.Equal(source.digest.Sum(nil), duplicate.digest.Sum(nil))
+		bytes.Equal(bodyDigestLocked(source), bodyDigestLocked(duplicate))
 }
 
 var stageNamesInOrder = [...]string{

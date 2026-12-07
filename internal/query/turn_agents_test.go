@@ -217,6 +217,7 @@ func (fixture *responsesTurnFixture) send(auditID string, createdAtNS int64, inp
 		t.Fatalf("%s: fixture must link by conversation key alone, key=%q previous=%q", auditID, turn.ConversationKey, turn.PreviousResponseID)
 	}
 	turn.CreatedAtNS = createdAtNS + 2
+	turn.UseLegacyGZIP = true
 	prepared, err := auditmodel.Prepare(turn, cipher)
 	if err != nil {
 		t.Fatal(err)

@@ -40,6 +40,8 @@ func capturePayloadDigestFor(ctx context.Context, transaction dbTransaction, aud
 		return capturePayloadDigest(ctx, transaction, auditID)
 	case storage.CaptureVersion2:
 		return capturePayloadDigestV2(ctx, transaction, auditID)
+	case storage.CaptureVersion3:
+		return capturePayloadDigestV3(ctx, transaction, auditID)
 	default:
 		return nil, fmt.Errorf("postgres integrity: unknown capture version %d", version)
 	}

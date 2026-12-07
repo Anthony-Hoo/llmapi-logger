@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/security"
 	"llmapi-logger/internal/storage"
 )
@@ -32,18 +33,33 @@ type storedTurnHeader struct {
 	ParentBase          string
 	RequestItemCount    int
 	RequestSequenceHash []byte
+	RefsBin             []byte
 }
 
 func saveParsedAudit(transaction dbTransaction, value ParsedAudit, signer *security.IntegritySigner) error {
+	return saveParsedAuditCached(transaction, nil, value, signer)
+}
+
+func saveParsedAuditCached(transaction dbTransaction, caches *writerCaches, value ParsedAudit, signer *security.IntegritySigner) error {
 	if err := upsertParsedResult(transaction, value.Result); err != nil {
 		return err
+	}
+
+	var captureVersion int64
+	if err := transaction.QueryRow(`SELECT capture_version FROM audit_records WHERE audit_id = $1`, value.Result.AuditID).Scan(&captureVersion); err != nil {
+		return fmt.Errorf("postgres writer: read parsed audit capture version: %w", err)
 	}
 
 	graphVerified := false
 	var reconstructed []auditmodel.ObjectRef
 	if value.Turn != nil {
 		var err error
-		if reconstructed, err = persistTurn(transaction, *value.Turn); err != nil {
+		if captureVersion == CaptureVersion3 {
+			reconstructed, err = persistTurnV3SQL(transaction, *value.Turn, storage.DefaultInlineResponseEnvelopeMaxBytes)
+		} else {
+			reconstructed, err = persistTurn(transaction, *value.Turn)
+		}
+		if err != nil {
 			return err
 		}
 		graphVerified = true
@@ -53,11 +69,17 @@ func saveParsedAudit(transaction dbTransaction, value ParsedAudit, signer *secur
 	if err != nil {
 		return err
 	}
-	if err := applySideRetention(transaction, value.Result.AuditID, decision.ReleaseRequest, StageRequestReceived, StageRequestSent); err != nil {
-		return err
-	}
-	if err := applySideRetention(transaction, value.Result.AuditID, decision.ReleaseResponse, StageResponseReceived, StageResponseSent); err != nil {
-		return err
+	if captureVersion == CaptureVersion3 {
+		if err := applySideRetentionV3(transaction, value.Result.AuditID, decision.ReleaseRequest, decision.ReleaseResponse); err != nil {
+			return err
+		}
+	} else {
+		if err := applySideRetention(transaction, value.Result.AuditID, decision.ReleaseRequest, StageRequestReceived, StageRequestSent); err != nil {
+			return err
+		}
+		if err := applySideRetention(transaction, value.Result.AuditID, decision.ReleaseResponse, StageResponseReceived, StageResponseSent); err != nil {
+			return err
+		}
 	}
 
 	parent, err := transaction.Exec(`
@@ -86,7 +108,7 @@ WHERE audit_id = $2
 		if err != nil {
 			return err
 		}
-		if err := appendIntegrityEvent(transaction, signer, value.Result.AuditID, integritySemanticCompacted, payloadDigest, value.Result.ParsedAtNS); err != nil {
+		if err := appendIntegrityEventCached(transaction, caches, signer, value.Result.AuditID, integritySemanticCompacted, payloadDigest, value.Result.ParsedAtNS); err != nil {
 			return err
 		}
 	} else if value.Result.ErrorCode != nil && (*value.Result.ErrorCode == "reconstruction_failed" || *value.Result.ErrorCode == "normalization_failed") {
@@ -94,7 +116,7 @@ WHERE audit_id = $2
 		if err != nil {
 			return err
 		}
-		if err := appendIntegrityEvent(transaction, signer, value.Result.AuditID, integrityReconstructionFailed, payloadDigest, value.Result.ParsedAtNS); err != nil {
+		if err := appendIntegrityEventCached(transaction, caches, signer, value.Result.AuditID, integrityReconstructionFailed, payloadDigest, value.Result.ParsedAtNS); err != nil {
 			return err
 		}
 	}
@@ -176,20 +198,51 @@ func decideRawRetention(transaction dbTransaction, value ParsedAudit, graphVerif
 		UpstreamErrorClass: result.UpstreamErrorClass,
 	}
 	var statusCode sql.NullInt64
+	var captureVersion, startedAt int64
 	var responseBodies int
 	if err := transaction.QueryRow(`
-SELECT forward_status, capture_status, status_code,
+SELECT forward_status, capture_status, status_code, capture_version, started_at_ns,
        (SELECT COUNT(*) FROM body_streams WHERE audit_id = $1 AND stage IN ($2, $3))
 FROM audit_records
-WHERE audit_id = $1`, result.AuditID, StageResponseReceived, StageResponseSent).Scan(&outcome.ForwardStatus, &outcome.CaptureStatus, &statusCode, &responseBodies); err != nil {
+WHERE audit_id = $1`, result.AuditID, StageResponseReceived, StageResponseSent).Scan(&outcome.ForwardStatus, &outcome.CaptureStatus, &statusCode, &captureVersion, &startedAt, &responseBodies); err != nil {
 		return storage.RawRetention{}, fmt.Errorf("postgres writer: read raw retention outcome: %w", err)
+	}
+	if statusCode.Valid {
+		outcome.StatusCode = &statusCode.Int64
+	}
+	if captureVersion == CaptureVersion3 {
+		var metaBin []byte
+		if err := transaction.QueryRow(`SELECT meta_bin FROM audit_capture_blocks WHERE audit_id = $1`, result.AuditID).Scan(&metaBin); err != nil {
+			return storage.RawRetention{}, fmt.Errorf("postgres writer: read v3 retention meta: %w", err)
+		}
+		meta, err := captureblock.DecodeMeta(result.AuditID, startedAt, metaBin)
+		if err != nil {
+			return storage.RawRetention{}, fmt.Errorf("postgres writer: decode v3 retention meta: %w", err)
+		}
+		v3RespBodies := 0
+		mergedStages := 0
+		for _, body := range meta.Bodies {
+			if body.Stage == StageResponseReceived || body.Stage == StageResponseSent {
+				v3RespBodies++
+			}
+			src := body.SourceStage
+			if src == "" {
+				src = body.Stage
+			}
+			if ((body.Stage == StageRequestReceived && src == StageRequestReceived) ||
+				(body.Stage == StageRequestSent && src == StageRequestReceived)) &&
+				body.State == StageStateComplete &&
+				(body.ErrorCode == nil || *body.ErrorCode != "body_stage_mismatch") {
+				mergedStages++
+			}
+		}
+		outcome.ResponseOmitted = value.Turn.ResponseLayout == auditmodel.LayoutNone && v3RespBodies > 0
+		outcome.RequestStagesMerged = mergedStages == 2
+		return rawRetentionDecision(outcome), nil
 	}
 	// A request-only turn: a response body was captured and the turn does not
 	// carry it.
 	outcome.ResponseOmitted = value.Turn.ResponseLayout == auditmodel.LayoutNone && responseBodies > 0
-	if statusCode.Valid {
-		outcome.StatusCode = &statusCode.Int64
-	}
 	var mergedStages int
 	if err := transaction.QueryRow(`
 SELECT COUNT(*)
@@ -203,6 +256,54 @@ WHERE audit_id = $1
 	}
 	outcome.RequestStagesMerged = mergedStages == 2
 	return rawRetentionDecision(outcome), nil
+}
+
+func applySideRetentionV3(transaction dbTransaction, auditID string, releaseRequest, releaseResponse bool) error {
+	var startedAt int64
+	var metaBin []byte
+	if err := transaction.QueryRow(`
+SELECT a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id
+WHERE a.audit_id = $1`, auditID).Scan(&startedAt, &metaBin); err != nil {
+		return fmt.Errorf("postgres writer: read v3 capture block for retention: %w", err)
+	}
+	meta, err := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+	if err != nil {
+		return fmt.Errorf("postgres writer: decode v3 capture block for retention: %w", err)
+	}
+	if releaseRequest {
+		if _, err := transaction.Exec(`DELETE FROM body_chunks WHERE audit_id = $1 AND stage IN ($2, $3)`, auditID, StageRequestReceived, StageRequestSent); err != nil {
+			return fmt.Errorf("postgres writer: delete v3 compacted request chunks: %w", err)
+		}
+	}
+	if releaseResponse {
+		if _, err := transaction.Exec(`DELETE FROM body_chunks WHERE audit_id = $1 AND stage IN ($2, $3)`, auditID, StageResponseReceived, StageResponseSent); err != nil {
+			return fmt.Errorf("postgres writer: delete v3 compacted response chunks: %w", err)
+		}
+	}
+	updates := make(map[string]captureblock.BodyRetentionUpdate, len(meta.Bodies))
+	for _, body := range meta.Bodies {
+		release := false
+		if body.Stage == StageRequestReceived || body.Stage == StageRequestSent {
+			release = releaseRequest
+		} else if body.Stage == StageResponseReceived || body.Stage == StageResponseSent {
+			release = releaseResponse
+		}
+		if release {
+			updates[body.Stage] = captureblock.BodyRetentionUpdate{RetentionState: RetentionMetadata, StoredLength: 0, ChunkCount: 0}
+		} else {
+			updates[body.Stage] = captureblock.BodyRetentionUpdate{RetentionState: RetentionFull, StoredLength: body.StoredLength, ChunkCount: body.ChunkCount}
+		}
+	}
+	rewritten, err := captureblock.RewriteBodyRetention(auditID, startedAt, metaBin, updates)
+	if err != nil {
+		return fmt.Errorf("postgres writer: rewrite v3 capture block retention: %w", err)
+	}
+	if _, err := transaction.Exec(`UPDATE audit_capture_blocks SET meta_bin = $1 WHERE audit_id = $2`, rewritten, auditID); err != nil {
+		return fmt.Errorf("postgres writer: update v3 capture block retention: %w", err)
+	}
+	return nil
 }
 
 // applySideRetention sets the retention of one side's two stages. Releasing
@@ -440,6 +541,9 @@ WHERE binary_hash IN (`+placeholders(len(arguments))+`)`, arguments...)
 	for _, object := range objects {
 		identity, exists := stored[string(object.Hash)]
 		if !exists {
+			if object.Reused || len(object.DataEnc) == 0 {
+				return nil, localWriteError("postgres writer: reused binary object missing from store")
+			}
 			// A repeated hash in the same turn is then checked against the
 			// first occurrence, as the row it is about to become.
 			stored[string(object.Hash)] = binaryIdentity{mediaType: object.MediaType, plaintextLength: object.PlaintextLength}
@@ -563,6 +667,9 @@ WHERE object_hash IN (`+placeholders(len(arguments))+`)`, arguments...)
 	for _, object := range objects {
 		identity, exists := stored[string(object.Hash)]
 		if !exists {
+			if object.Reused || len(object.DataEnc) == 0 {
+				return nil, localWriteError("postgres writer: reused content object missing from store")
+			}
 			stored[string(object.Hash)] = contentIdentity{semanticHash: object.SemanticHash, kind: object.Kind, plaintextLength: object.PlaintextLength}
 			missing = append(missing, object)
 			continue
@@ -859,37 +966,55 @@ INSERT INTO turns (
 }
 
 func insertContextOperations(transaction dbTransaction, turnID string, operations []auditmodel.ContextOp) error {
-	for index, operation := range operations {
-		var slot any
-		var objectHash any
-		var semanticHash any
-		if operation.Ref != nil {
-			slot = operation.Ref.Slot
-			objectHash = operation.Ref.ObjectHash
-			semanticHash = operation.Ref.SemanticHash
+	if len(operations) == 0 {
+		return nil
+	}
+	return forEachInsertBatch(len(operations), nil, func(start, end int) error {
+		batch := operations[start:end]
+		values := make([]string, 0, len(batch))
+		arguments := make([]any, 0, len(batch)*7)
+		for i, operation := range batch {
+			var slot any
+			var objectHash any
+			var semanticHash any
+			if operation.Ref != nil {
+				slot = operation.Ref.Slot
+				objectHash = operation.Ref.ObjectHash
+				semanticHash = operation.Ref.SemanticHash
+			}
+			values = append(values, "("+placeholders(7, i*7)+")")
+			arguments = append(arguments, turnID, start+i, operation.Operation, operation.Count, slot, objectHash, semanticHash)
 		}
 		if _, err := transaction.Exec(`
 INSERT INTO turn_context_ops (
     turn_id, op_index, operation, item_count, slot, object_hash, semantic_hash
-) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-			turnID, index, operation.Operation, operation.Count, slot, objectHash, semanticHash,
-		); err != nil {
+) VALUES `+strings.Join(values, ","), arguments...); err != nil {
 			return fmt.Errorf("postgres writer: insert turn context op: %w", err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func insertResponseItems(transaction dbTransaction, turnID string, refs []auditmodel.ObjectRef) error {
-	for index, ref := range refs {
+	if len(refs) == 0 {
+		return nil
+	}
+	return forEachInsertBatch(len(refs), nil, func(start, end int) error {
+		batch := refs[start:end]
+		values := make([]string, 0, len(batch))
+		arguments := make([]any, 0, len(batch)*5)
+		for i, ref := range batch {
+			values = append(values, "("+placeholders(5, i*5)+")")
+			arguments = append(arguments, turnID, start+i, ref.Slot, ref.ObjectHash, ref.SemanticHash)
+		}
 		if _, err := transaction.Exec(`
 INSERT INTO turn_response_items (
     turn_id, ordinal, slot, object_hash, semantic_hash
-) VALUES ($1, $2, $3, $4, $5)`, turnID, index, ref.Slot, ref.ObjectHash, ref.SemanticHash); err != nil {
+) VALUES `+strings.Join(values, ","), arguments...); err != nil {
 			return fmt.Errorf("postgres writer: insert turn response item: %w", err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // chooseTurnParent also returns the parent chains it loaded, for the writes
@@ -1128,17 +1253,39 @@ SELECT EXISTS(
 	}, nil
 }
 
+func stripToolRefs(refs []auditmodel.ObjectRef) []auditmodel.ObjectRef {
+	hasTool := false
+	for _, ref := range refs {
+		if ref.Slot == auditmodel.SlotTools {
+			hasTool = true
+			break
+		}
+	}
+	if !hasTool {
+		return refs
+	}
+	filtered := make([]auditmodel.ObjectRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Slot != auditmodel.SlotTools {
+			filtered = append(filtered, ref)
+		}
+	}
+	return filtered
+}
+
 func strongContextRelationship(request, response, current []auditmodel.ObjectRef) (bool, string, int) {
 	if sameRefSequence(request, current) {
 		return true, "retry", 90
 	}
-	post := append(cloneObjectRefs(request), response...)
-	commonPost := semanticPrefix(post, current)
+	reqNoTools := stripToolRefs(request)
+	curNoTools := stripToolRefs(current)
+	post := append(cloneObjectRefs(reqNoTools), response...)
+	commonPost := semanticPrefix(post, curNoTools)
 	if len(post) >= 2 && commonPost >= len(post)-1 {
 		return true, "continuation", 85
 	}
-	commonRequest := semanticPrefix(request, current)
-	minimum := min(len(request), len(current))
+	commonRequest := semanticPrefix(reqNoTools, curNoTools)
+	minimum := min(len(reqNoTools), len(curNoTools))
 	if minimum >= 2 && commonRequest >= 2 && commonRequest*100/minimum >= 70 {
 		return true, "context_edit", 75
 	}
@@ -1169,10 +1316,14 @@ func semanticPrefix(left, right []auditmodel.ObjectRef) int {
 // forward. Only requested endpoints enter the bounded memo: retaining every
 // full ancestor history made an increasing chain quadratic in live memory.
 func loadRequestRefs(transaction dbTransaction, turnID string, memo map[string][]auditmodel.ObjectRef, visiting map[string]bool) ([]auditmodel.ObjectRef, error) {
+	return loadRequestRefsForSchema(transaction, turnID, memo, visiting, schemaLive)
+}
+
+func loadRequestRefsForSchema(transaction dbTransaction, turnID string, memo map[string][]auditmodel.ObjectRef, visiting map[string]bool, schema digestSchema) ([]auditmodel.ObjectRef, error) {
 	if cached, ok := memo[turnID]; ok {
 		return cloneObjectRefs(cached), nil
 	}
-	headers, err := preloadAncestorHeaders(transaction, turnID, memo, maxAncestorHeaders)
+	headers, err := preloadAncestorHeadersForSchema(transaction, turnID, memo, maxAncestorHeaders, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -1225,7 +1376,13 @@ func loadRequestRefs(transaction dbTransaction, turnID string, memo map[string][
 			responseIDs = append(responseIDs, *frame.header.ParentTurnID)
 		}
 	}
-	operationsByTurn, responsesByTurn, err := preloadAncestorReferences(transaction, ids, responseIDs, maxAncestorReferenceRows)
+	var operationsByTurn map[string][]auditmodel.ContextOp
+	var responsesByTurn map[string][]auditmodel.ObjectRef
+	if schema == schemaLive {
+		operationsByTurn, responsesByTurn, err = preloadAncestorReferencesWithHeaders(transaction, headers, ids, responseIDs, maxAncestorReferenceRows)
+	} else {
+		operationsByTurn, responsesByTurn, err = preloadAncestorReferences(transaction, ids, responseIDs, maxAncestorReferenceRows)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1298,6 +1455,10 @@ ORDER BY op_index`, turnID)
 }
 
 func loadResponseRefs(transaction dbTransaction, turnID string) ([]auditmodel.ObjectRef, error) {
+	return loadResponseRefsForSchema(transaction, turnID, schemaLive)
+}
+
+func loadResponseRefsForSchema(transaction dbTransaction, turnID string, schema digestSchema) ([]auditmodel.ObjectRef, error) {
 	rows, err := transaction.Query(`
 SELECT slot, object_hash, semantic_hash
 FROM turn_response_items
@@ -1306,16 +1467,29 @@ ORDER BY ordinal`, turnID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var refs []auditmodel.ObjectRef
 	for rows.Next() {
 		var ref auditmodel.ObjectRef
 		if err := rows.Scan(&ref.Slot, &ref.ObjectHash, &ref.SemanticHash); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		refs = append(refs, ref)
 	}
-	return refs, rows.Err()
+	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+	if len(refs) == 0 && schema == schemaLive {
+		var refsBin []byte
+		if err := transaction.QueryRow(`SELECT refs_bin FROM turns WHERE turn_id = $1`, turnID).Scan(&refsBin); err == nil && len(refsBin) > 0 {
+			_, resp, err := auditmodel.DecodeTurnRefsWithLimit(refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+			if err != nil {
+				return nil, localWriteError("postgres writer: decode turns.refs_bin: " + err.Error())
+			}
+			return resp, nil
+		}
+	}
+	return refs, nil
 }
 
 func nullableString(value string) any {

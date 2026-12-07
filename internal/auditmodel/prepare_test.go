@@ -140,7 +140,7 @@ func TestPrepareCompressesLongTextBeforeEncryption(t *testing.T) {
 			object = candidate
 		}
 	}
-	if object.Compression != CompressionGZIP || object.EncodedLength >= object.PlaintextLength {
+	if (object.Compression != CompressionZSTDJ1 && object.Compression != CompressionZSTD && object.Compression != CompressionGZIP) || object.EncodedLength >= object.PlaintextLength {
 		t.Fatalf("content compression = %q %d/%d", object.Compression, object.EncodedLength, object.PlaintextLength)
 	}
 	if bytes.Contains(object.DataEnc, []byte("compressible audit text")) {

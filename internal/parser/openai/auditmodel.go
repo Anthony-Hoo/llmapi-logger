@@ -26,7 +26,9 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 	}
 	if input.Request.Present {
 		var root map[string]any
-		if err := auditmodel.DecodeJSON(input.Request.Data, &root); err != nil || root == nil {
+		if result.Exchange != nil && result.Exchange.RequestRoot != nil {
+			root = result.Exchange.RequestRoot
+		} else if err := auditmodel.DecodeJSON(input.Request.Data, &root); err != nil || root == nil {
 			return auditmodel.Turn{}, fmt.Errorf("openai normalizer: request JSON: %w", err)
 		}
 		if err := auditmodel.CheckReservedMarkers(root); err != nil {
@@ -46,7 +48,11 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 	}
 	if input.Response.Present {
 		if base.LooksLikeSSE(input.Response.ContentType, input.Response.Data) {
-			response, err := implementation.normalizeStreamResponse(input.Response.Data, result)
+			var cached *cachedStream
+			if result.Exchange != nil {
+				cached, _ = result.Exchange.StreamState.(*cachedStream)
+			}
+			response, err := implementation.normalizeStreamResponse(input.Response.Data, result, cached)
 			if err != nil {
 				return auditmodel.Turn{}, err
 			}
@@ -56,7 +62,9 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 			turn.ResponseOriginal = response.original
 		} else {
 			var root map[string]any
-			if err := auditmodel.DecodeJSON(input.Response.Data, &root); err != nil || root == nil {
+			if result.Exchange != nil && result.Exchange.ResponseRoot != nil {
+				root = result.Exchange.ResponseRoot
+			} else if err := auditmodel.DecodeJSON(input.Response.Data, &root); err != nil || root == nil {
 				return auditmodel.Turn{}, fmt.Errorf("openai normalizer: response JSON: %w", err)
 			}
 			if err := auditmodel.CheckReservedMarkers(root); err != nil {
@@ -91,14 +99,8 @@ type normalizedSide struct {
 }
 
 func (implementation *Parser) normalizeRequest(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	items := make([]auditmodel.Item, 0)
 	switch implementation.name {
 	case ChatCompletions:
@@ -117,7 +119,15 @@ func (implementation *Parser) normalizeRequest(root map[string]any) (normalizedS
 			})
 		}
 		delete(envelope, "messages")
-		return normalizedSide{layout: auditmodel.LayoutOpenAIChatRequest, envelope: envelope, items: items, original: original}, nil
+		layout := auditmodel.LayoutOpenAIChatRequest
+		if tools, ok := envelope[auditmodel.SlotTools].([]any); ok && len(tools) > 0 {
+			delete(envelope, auditmodel.SlotTools)
+			for _, tool := range tools {
+				items = append(items, auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tool", Value: tool})
+			}
+			layout = auditmodel.LayoutOpenAIChatRequestTools
+		}
+		return normalizedSide{layout: layout, envelope: envelope, items: items, original: original}, nil
 	case Responses, ResponsesCompact:
 		if instructions, exists := envelope["instructions"]; exists && instructions != nil {
 			items = append(items, auditmodel.Item{
@@ -138,6 +148,20 @@ func (implementation *Parser) normalizeRequest(root map[string]any) (normalizedS
 			} else {
 				layout = auditmodel.LayoutOpenAIResponsesRequestSingle
 				items = append(items, responseInputItem(inputValue))
+			}
+		}
+		if tools, ok := envelope[auditmodel.SlotTools].([]any); ok && len(tools) > 0 {
+			delete(envelope, auditmodel.SlotTools)
+			for _, tool := range tools {
+				items = append(items, auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tool", Value: tool})
+			}
+			switch layout {
+			case auditmodel.LayoutOpenAIResponsesRequestArray:
+				layout = auditmodel.LayoutOpenAIResponsesRequestArrayTools
+			case auditmodel.LayoutOpenAIResponsesRequestSingle:
+				layout = auditmodel.LayoutOpenAIResponsesRequestSingleTools
+			default:
+				layout = auditmodel.LayoutOpenAIResponsesRequestNoneTools
 			}
 		}
 		return normalizedSide{layout: layout, envelope: envelope, items: items, original: original}, nil
@@ -163,48 +187,62 @@ func (implementation *Parser) normalizeRequest(root map[string]any) (normalizedS
 }
 
 func (implementation *Parser) normalizeJSONResponse(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	items := make([]auditmodel.Item, 0)
 	switch implementation.name {
 	case ChatCompletions:
-		choices := protocolutil.Slice(envelope["choices"])
-		for _, choiceValue := range choices {
-			choice := protocolutil.Map(choiceValue)
-			if choice == nil {
-				continue
+		if choices, ok := envelope["choices"].([]any); ok {
+			clonedChoices := make([]any, len(choices))
+			copy(clonedChoices, choices)
+			mutated := false
+			for i, choiceValue := range choices {
+				choice := protocolutil.Map(choiceValue)
+				if choice == nil {
+					continue
+				}
+				message, exists := choice["message"]
+				if !exists {
+					continue
+				}
+				index := len(items)
+				items = append(items, auditmodel.Item{
+					Slot: auditmodel.SlotChoice, Kind: itemKind(protocolutil.Map(message), "message"), Value: message,
+					Display: displayForChatMessage(protocolutil.Map(message), conversation.PhaseResponse, conversation.DirectionUpstreamToClient),
+				})
+				clonedChoice := auditmodel.ShallowCloneMap(choice)
+				clonedChoice["message"] = auditmodel.ItemMarker(index)
+				clonedChoices[i] = clonedChoice
+				mutated = true
 			}
-			message, exists := choice["message"]
-			if !exists {
-				continue
+			if mutated {
+				envelope["choices"] = clonedChoices
 			}
-			index := len(items)
-			items = append(items, auditmodel.Item{
-				Slot: auditmodel.SlotChoice, Kind: itemKind(protocolutil.Map(message), "message"), Value: message,
-				Display: displayForChatMessage(protocolutil.Map(message), conversation.PhaseResponse, conversation.DirectionUpstreamToClient),
-			})
-			choice["message"] = auditmodel.ItemMarker(index)
 		}
 	case Completions:
-		choices := protocolutil.Slice(envelope["choices"])
-		for _, choiceValue := range choices {
-			choice := protocolutil.Map(choiceValue)
-			if choice == nil {
-				continue
+		if choices, ok := envelope["choices"].([]any); ok {
+			clonedChoices := make([]any, len(choices))
+			copy(clonedChoices, choices)
+			mutated := false
+			for i, choiceValue := range choices {
+				choice := protocolutil.Map(choiceValue)
+				if choice == nil {
+					continue
+				}
+				text, exists := choice["text"]
+				if !exists {
+					continue
+				}
+				index := len(items)
+				items = append(items, auditmodel.Item{Slot: auditmodel.SlotChoice, Kind: "completion", Value: text, Display: displayForPrompt(text)})
+				clonedChoice := auditmodel.ShallowCloneMap(choice)
+				clonedChoice["text"] = auditmodel.ItemMarker(index)
+				clonedChoices[i] = clonedChoice
+				mutated = true
 			}
-			text, exists := choice["text"]
-			if !exists {
-				continue
+			if mutated {
+				envelope["choices"] = clonedChoices
 			}
-			index := len(items)
-			items = append(items, auditmodel.Item{Slot: auditmodel.SlotChoice, Kind: "completion", Value: text, Display: displayForPrompt(text)})
-			choice["text"] = auditmodel.ItemMarker(index)
 		}
 	case Responses, ResponsesCompact:
 		output, exists := envelope["output"]
@@ -239,12 +277,22 @@ func (implementation *Parser) normalizeJSONResponse(root map[string]any) (normal
 // item objects, and the next request shares them as it does for a
 // non-stream answer. A Responses body also stores its echoed instructions
 // and tools as items, which repeat on every turn of a conversation.
-func (implementation *Parser) normalizeStreamResponse(data []byte, result base.Result) (normalizedSide, error) {
-	events, _ := base.DecodeSSEWithStatus(data)
+func (implementation *Parser) normalizeStreamResponse(data []byte, result base.Result, cached *cachedStream) (normalizedSide, error) {
+	var events []base.SSEEvent
+	var fold streamFold
+	if cached != nil {
+		events = cached.events
+		fold = cached.fold
+	} else {
+		events, _ = base.DecodeSSEWithStatus(data)
+		if len(events) == 0 {
+			return normalizedSide{}, errors.New("openai normalizer: empty SSE")
+		}
+		fold = foldStream(events, implementation.name)
+	}
 	if len(events) == 0 {
 		return normalizedSide{}, errors.New("openai normalizer: empty SSE")
 	}
-	fold := foldStream(events, implementation.name)
 	if fold.problem != nil {
 		return normalizedSide{}, fold.problem
 	}
@@ -262,19 +310,29 @@ func (implementation *Parser) normalizeStreamResponse(data []byte, result base.R
 	}
 	items := split.items
 	if implementation.name == Responses || implementation.name == ResponsesCompact {
-		for _, echo := range []struct{ key, slot string }{{"instructions", auditmodel.SlotInstructions}, {"tools", auditmodel.SlotTools}} {
-			value, exists := body[echo.key]
-			if !exists || value == nil {
-				continue
+		if value, exists := body["instructions"]; exists && value != nil {
+			item := auditmodel.Item{
+				Slot:    auditmodel.SlotInstructions,
+				Kind:    "instructions",
+				Value:   value,
+				Display: displayForInstructions(value),
 			}
-			item := auditmodel.Item{Slot: echo.slot, Kind: echo.key, Value: value}
-			if echo.key == "instructions" {
-				// The same kind and value as the request's instructions item,
-				// so both are one object.
-				item.Display = displayForInstructions(value)
-			}
-			body[echo.key] = auditmodel.ItemMarker(len(items))
+			body["instructions"] = auditmodel.ItemMarker(len(items))
 			items = append(items, item)
+		}
+		if value, exists := body["tools"]; exists && value != nil {
+			if tools, ok := value.([]any); ok && len(tools) > 0 {
+				markers := make([]any, 0, len(tools))
+				for _, tool := range tools {
+					markers = append(markers, auditmodel.ItemMarker(len(items)))
+					items = append(items, auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tool", Value: tool})
+				}
+				body["tools"] = markers
+			} else {
+				item := auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tools", Value: value}
+				body["tools"] = auditmodel.ItemMarker(len(items))
+				items = append(items, item)
+			}
 		}
 	}
 	fields := map[string]any{
@@ -292,16 +350,14 @@ func (implementation *Parser) normalizeStreamResponse(data []byte, result base.R
 	if len(residue) > 0 {
 		fields["residue"] = residue
 	}
-	original, err := cloneMap(fields)
+	baseFields, err := cloneMap(fields)
 	if err != nil {
 		return normalizedSide{}, err
 	}
+	original := auditmodel.ShallowCloneMap(baseFields)
 	original[auditmodel.SlotAggregate] = split.original
-	fields[auditmodel.SlotAggregate] = body
-	envelope, err := cloneMap(fields)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	envelope := baseFields
+	envelope[auditmodel.SlotAggregate] = body
 	return normalizedSide{layout: auditmodel.LayoutOpenAIStreamResponseV2, envelope: envelope, items: items, original: original}, nil
 }
 func responseInputItem(value any) auditmodel.Item {

@@ -36,14 +36,14 @@ func validateParsedAudit(value ParsedAudit) error {
 	}
 	for _, object := range turn.Objects {
 		if len(object.Hash) != 32 || len(object.SemanticHash) != 32 || object.Kind == "" ||
-			object.PlaintextLength < 0 || object.EncodedLength < 0 || len(object.DataEnc) == 0 ||
-			(object.Compression != auditmodel.CompressionNone && object.Compression != auditmodel.CompressionGZIP) {
+			object.PlaintextLength < 0 || object.EncodedLength < 0 || (!object.Reused && len(object.DataEnc) == 0) ||
+			!storage.ValidCompression(object.Compression) {
 			return errors.New("sqlite: invalid content object")
 		}
 	}
 	for _, binary := range turn.Binaries {
-		if len(binary.Hash) != 32 || binary.MediaType == "" || binary.PlaintextLength < 0 || binary.EncodedLength < 0 || len(binary.DataEnc) == 0 ||
-			(binary.Compression != auditmodel.CompressionNone && binary.Compression != auditmodel.CompressionGZIP) {
+		if len(binary.Hash) != 32 || binary.MediaType == "" || binary.PlaintextLength < 0 || binary.EncodedLength < 0 || (!binary.Reused && len(binary.DataEnc) == 0) ||
+			!storage.ValidCompression(binary.Compression) {
 			return errors.New("sqlite: invalid binary object")
 		}
 	}

@@ -113,10 +113,10 @@ WHERE conrelid = to_regclass($1) AND contype = 'c'`, table)
 func TestFreshStoreEndsAtVersionSevenWithHeaderBlock(t *testing.T) {
 	ctx := context.Background()
 	store, _ := openTestStore(t)
-	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	requireVersionSevenShape(t, store.readerDB, true)
 	audits := constraintDefinitions(t, store.readerDB, "audit_records")
-	if got := audits["audit_records_capture_version_check"]; got != "CHECK ((capture_version = ANY (ARRAY[(1)::bigint, (2)::bigint]))) NOT VALID" {
+	if got := audits["audit_records_capture_version_check"]; got != "CHECK ((capture_version = ANY (ARRAY[(1)::bigint, (2)::bigint, (3)::bigint]))) NOT VALID" {
 		t.Fatalf("capture_version constraint = %q", got)
 	}
 	stages := constraintDefinitions(t, store.readerDB, "http_stages")
@@ -142,13 +142,13 @@ func TestFreshStoreEndsAtVersionSevenWithHeaderBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
-		`UPDATE audit_records SET capture_version = 3 WHERE audit_id = 'version-check'`,
+		`UPDATE audit_records SET capture_version = 4 WHERE audit_id = 'version-check'`,
 		`UPDATE audit_records SET capture_version = 0 WHERE audit_id = 'version-check'`,
 		`INSERT INTO http_stages (audit_id, stage, state, proto, method, host, started_at_ns, content_type)
 		 VALUES ('version-check', 'request_for_newapi_received_from_nginx', 'streaming', 'HTTP/1.1', 'POST', 'example.com', 1, '')`,
 		`INSERT INTO http_stages (audit_id, stage, state, proto, method, host, started_at_ns, content_encoding)
 		 VALUES ('version-check', 'request_for_newapi_received_from_nginx', 'streaming', 'HTTP/1.1', 'POST', 'example.com', 1, '')`,
-		`INSERT INTO http_header_blocks (audit_id, compression, plaintext_length, block_enc) VALUES ('version-check', 'zstd', 1, '\x01')`,
+		`INSERT INTO http_header_blocks (audit_id, compression, plaintext_length, block_enc) VALUES ('version-check', 'lz4', 1, '\x01')`,
 		`INSERT INTO http_header_blocks (audit_id, compression, plaintext_length, block_enc) VALUES ('version-check', 'none', -1, '\x01')`,
 		`INSERT INTO http_header_blocks (audit_id, compression, plaintext_length, block_enc) VALUES ('missing', 'none', 1, '\x01')`,
 	} {
@@ -208,7 +208,7 @@ func TestMigrationSevenUpgradesVersionSixDatabaseWithoutRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	for _, rollback := range []string{rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
 		if _, err := admin.ExecContext(ctx, rollback); err != nil {
 			t.Fatalf("documented rollback SQL: %v", err)
 		}
@@ -324,7 +324,7 @@ ORDER BY c.relname, l.mode`)
 		t.Fatalf("open version 6 database: %v", err)
 	}
 	t.Logf("Open with migration 007: %v", time.Since(openStarted).Round(time.Millisecond))
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	requireVersionSevenShape(t, admin, true)
 	if after := relationFiles(t, admin, tables...); !slices.Equal(before, after) {
 		t.Fatalf("relation files before %v, after %v", before, after)
@@ -346,7 +346,7 @@ SELECT (SELECT COUNT(*) FROM audit_records WHERE capture_version = 1),
 	// The documented rollback undoes 007 on a database with version 1 rows,
 	// and refuses once a version 2 audit exists. Migration 008 is rolled back
 	// first each time.
-	for _, rollback := range []string{rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
 		if _, err := admin.ExecContext(ctx, rollback); err != nil {
 			t.Fatalf("documented rollback SQL with rows: %v", err)
 		}
@@ -363,8 +363,10 @@ SELECT (SELECT COUNT(*) FROM audit_records WHERE capture_version = 1),
 	if _, err := admin.ExecContext(ctx, `UPDATE audit_records SET capture_version = 2 WHERE audit_id = 'seed-1'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(ctx, rollbackToSchemaSevenSQL); err != nil {
-		t.Fatal(err)
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL} {
+		if _, err := admin.ExecContext(ctx, rollback); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := admin.ExecContext(ctx, rollbackToSchemaSixSQL); err == nil || !strings.Contains(err.Error(), "capture version 2 audits exist") {
 		t.Fatalf("rollback with a version 2 audit: %v", err)

@@ -456,8 +456,14 @@ func TestArchiveKeepsAuditsWhoseEventsNoLongerMatch(t *testing.T) {
 	}
 	ids := rig.auditIDs()
 	captureTampered, semanticTampered := turns[1], leaf
-	if _, err := rig.rw.Exec(`UPDATE http_stages SET host = host || '.tampered' WHERE audit_id = $1 AND stage = $2`, captureTampered, storage.StageRequestSent); err != nil {
+	res, err := rig.rw.Exec(`UPDATE http_stages SET host = host || '.tampered' WHERE audit_id = $1 AND stage = $2`, captureTampered, storage.StageRequestSent)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		if _, err := rig.rw.Exec(`UPDATE audit_capture_blocks SET sealed_enc = set_byte(sealed_enc, 0, get_byte(sealed_enc, 0) # 1) WHERE audit_id = $1`, captureTampered); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := rig.rw.Exec(`UPDATE parsed_results SET response_model = 'tampered-model' WHERE audit_id = $1`, semanticTampered); err != nil {
 		t.Fatal(err)

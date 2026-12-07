@@ -151,7 +151,10 @@ CREATE INDEX audit_analysis_model_idx   ON audit_analysis(model, started_at_ns);
 说明：
 
 - 不做日汇总表。单机单用户量级下，按时间索引的 `GROUP BY` 足够；需要时再加 rollup，不提前设计。
-- `detail_enc` 使用与其他对象相同的 AES-256-GCM、独立 nonce 和 audit 级 AAD。
+- `detail_enc` 使用与其他对象相同的 AES-256-GCM、独立 nonce 和 audit 级 AAD。存储格式已演进至 `AID2`（`internal/insights/detail_compact.go`，信封魔数 `AIE\x03` / 节点魔数 `AIN\x02`，二进制编码 + Zstd 自适应压缩）：
+  - **根轮次分块**：工具列表存为 1 个根工具节点，请求条目与指纹按每节点最多 32 项打包写入 `analysis_detail_objects`（替代旧 `AID1` 每条目 1 节点），将百项根轮次的对象行数与存储字节压低一个数量级以上。
+  - **续轮小增量内联**：续轮相对前驱持久锚点 `prev.Root` 的新增增量若满足条目数 `<= 32` 且编码后原始长度 `<= 384 B`（或 Zstd 压缩后 `<= 256 B`），直接内联在 `audit_analysis.detail_enc` 信封中（标志位 `1<<5`）并保持 `detail_root = prev.Root`，写入 **0** 行 `analysis_detail_objects` 与 **0** 条随机 B-tree 索引；后续小续轮继续相对同一锚点累积，直到跨过阈值时一次性合并冲刷为 1 个外部增量块节点。
+  - **读取与向后兼容**：`OpenDetailMetadata`（如 Agent 树节点名读取）只解信封，不加载任何 `analysis_detail_objects` 行；`OpenDetailContext` 对内联 `AID2`、外部 `AID2`、历史 `AID1`（Schema 2 JSON 节点）及早期整份 JSON 行 100% 透明兼容。
 - keyed 指纹复用 `CredentialFingerprinter` 的派生模式，换一个域分离标签（`llmapi-logger/analysis-fingerprint-key/v1`）。
 
 ## 5. 算法
@@ -432,7 +435,7 @@ Header 名称可以在词表覆盖文件中改成你框架已有的名字（`con
 - **卡片取值口径**：会话卡片的角色、末步构成/prompt 总量取最新的 main/subagent 步骤；附属请求不开始 turn（`turn_start` 在统计和趋势序号中被忽略），其 `event_flags` 为 0（`prev_audit_id`/增删条目数仍保留）。
 - **趋势估算保持原始值**：`/trend` 返回未锚定的构成估算与真实 usage，锚定到 prompt 总量由前端完成（会话卡片与树节点由服务端锚定）。
 - **上下文窗口表**：内嵌表 `internal/insights/models/context_windows.json`，键为小写 `provider/model`（或裸模型名），值为上下文窗口 Token 数；`insights.context_windows` 的同键条目替换内嵌条目，新键追加。原价格表（`prices.json`、`pricing_file`、`schedules` 与 30 分钟时间槽聚合）已随[模块 21](21-newapi-billing.md) 删除。
-- **请求体被多次解析**：一次 audit 的请求体会被协议 parser、normalizer（OpenAI、Anthropic、Gemini）、insights 分析器（`Analyze`、`IdentifyAgent`、`SpawnPrompts`、`OpeningUserHints`）各自反序列化一次。输入受 `MaxDecodedBodyBytes`（64 MiB）限制且全部在异步 worker 中，不影响代理字节路径；合并为一次解码是后续优化，目前不做。
+- **热路径零重复解析与零明文链接缓存**：实时路径（含 Storage v3 内联终结后的派生批处理）通过 `AnalyzeParsed` / `AnalyzeAuditWithMeta` 直接复用 parser 已解析的请求 DOM（`RequestRoot`）与内存元数据，不再对同一请求体做多次 JSON 反序列化；同时可选的零明文 `MemoryLinkCache`（`internal/insights/link_cache.go`）在进程内缓存会话最近步骤指纹、`PrevDetailChain` 锚点、已知 `analysis_detail_objects` 哈希与 Agent 根指纹（仅在 `SaveAnalysis` 成功后提交，失败不污染缓存），将连续轮次的链接查库降至 0 次。离线回填路径仍按需读取并解析原始或重建后的正文（受 64 MiB 解码上限约束，不影响代理字节路径）。
 - **回填速率**：每个扫描 tick 最多 20 条，历史量大时需要数小时到数天，期间洞察页展示的是已分析部分。
 - **三层以上树依赖显式根标识**：分析行从不改写（`link.go`），没有根 Header 时根在分析时由父链上溯得到。两层树在任意到达顺序下都能按指纹合并；三层及以上的树中，孙节点先于中间节点被分析时，其 `agent_root_fpr` 停留在中间节点的指纹，会一直显示为独立的树，只有下一次 `AnalysisVersion` 升级触发的从旧到新回填才会修正（§11）。父节点请求尚未分析、已过期或不在作用域内时，树里出现 `visible=false` 的占位父节点，措辞为“父 Agent 不在范围内或尚未分析”，而不是断言权限问题。
 - **树节点名字来自解密**：`TreeNode.name` 由 agent-trees 端点解密每个节点最新一条非附属分析的 `detail_enc` 读出，不新增明文列（部署指南承诺 Header 只有指纹进明文列）。单次请求最多 40 次解密；detail 打不开只让该节点无名字。

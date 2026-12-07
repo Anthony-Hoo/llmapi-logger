@@ -27,10 +27,17 @@ func Adapter(name string) (base.Adapter, error) {
 func requestLayouts(name string) []string {
 	switch name {
 	case ChatCompletions:
-		return []string{auditmodel.LayoutOpenAIChatRequest}
+		return []string{auditmodel.LayoutOpenAIChatRequest, auditmodel.LayoutOpenAIChatRequestTools}
 	case Completions:
 		return []string{auditmodel.LayoutOpenAICompletionsPromptArray, auditmodel.LayoutOpenAICompletionsPromptSingle}
 	default:
-		return []string{auditmodel.LayoutOpenAIResponsesRequestArray, auditmodel.LayoutOpenAIResponsesRequestSingle, auditmodel.LayoutOpenAIResponsesRequestNone}
+		return []string{
+			auditmodel.LayoutOpenAIResponsesRequestArray,
+			auditmodel.LayoutOpenAIResponsesRequestSingle,
+			auditmodel.LayoutOpenAIResponsesRequestNone,
+			auditmodel.LayoutOpenAIResponsesRequestArrayTools,
+			auditmodel.LayoutOpenAIResponsesRequestSingleTools,
+			auditmodel.LayoutOpenAIResponsesRequestNoneTools,
+		}
 	}
 }

@@ -101,6 +101,7 @@ func writePerSideAudit(t *testing.T, store *Store, cipher security.Cipher, audit
 		RequestEnvelope: map[string]any{"model": "model-example"},
 		RequestItems:    []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: request["messages"].([]any)[0]}},
 		RequestOriginal: request, ResponseEnvelope: response, ResponseOriginal: response, CreatedAtNS: 6,
+		UseLegacyGZIP:   true,
 	}
 	if requestOnly {
 		turn.ResponseLayout, turn.ResponseEnvelope, turn.ResponseOriginal = auditmodel.LayoutNone, nil, nil

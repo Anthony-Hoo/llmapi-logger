@@ -158,6 +158,7 @@ func prepareGraphTestTurn(t *testing.T, cipher security.Cipher, auditID, previou
 		RequestOriginal:    map[string]any{"model": "model-example", "items": requestValues},
 		ResponseOriginal:   map[string]any{"id": responseID, "items": responseValues},
 		PreviousResponseID: previousResponseID, ResponseID: responseID, CreatedAtNS: createdAtNS,
+		UseLegacyGZIP:      true,
 	}, cipher)
 	if err != nil {
 		t.Fatalf("prepare %s: %v", auditID, err)

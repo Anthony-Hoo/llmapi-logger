@@ -7,6 +7,7 @@ import (
 	base "llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/policyclass"
 	"llmapi-logger/internal/parser/protocolutil"
+	"llmapi-logger/internal/parser/streamevidence"
 )
 
 const (
@@ -21,7 +22,8 @@ func (*Parser) Name() string    { return Messages }
 func (*Parser) Version() string { return version }
 
 func (*Parser) Parse(_ context.Context, input base.Input) base.Result {
-	result := base.Result{Status: base.StatusOK}
+	exchange := &base.ParsedExchange{}
+	result := base.Result{Status: base.StatusOK, Exchange: exchange}
 	parsedSides := 0
 	partial := false
 
@@ -31,12 +33,13 @@ func (*Parser) Parse(_ context.Context, input base.Input) base.Result {
 			partial = true
 		} else {
 			parsedSides++
+			exchange.RequestRoot = root
 			parseRequest(root, &result)
 		}
 	}
 	if input.Response.Present {
 		if base.LooksLikeSSE(input.Response.ContentType, input.Response.Data) {
-			if err := parseStream(input.Response.Data, &result); err != nil {
+			if err := parseStream(input.Response.Data, &result, exchange); err != nil {
 				partial = true
 			} else {
 				parsedSides++
@@ -49,6 +52,8 @@ func (*Parser) Parse(_ context.Context, input base.Input) base.Result {
 				parsedSides++
 				observed := false
 				result.ObservedStream = &observed
+				exchange.ResponseRoot = root
+				exchange.ResponseParsed = true
 				parseResponse(root, &result)
 				appendResponseConversation(root, &result)
 			}
@@ -107,11 +112,12 @@ func parseResponse(root map[string]any, result *base.Result) {
 	mergeToolCount(result, countToolBlocks(root["content"]))
 }
 
-func parseStream(data []byte, result *base.Result) error {
+func parseStream(data []byte, result *base.Result, exchange *base.ParsedExchange) error {
 	events, tailClosed := base.DecodeSSEWithStatus(data)
 	if len(events) == 0 {
 		return errors.New("anthropic parser: empty SSE")
 	}
+	decoded, markerErr := streamevidence.DecodeEvents(events)
 	observed := true
 	result.ObservedStream = &observed
 	terminal := false
@@ -119,16 +125,16 @@ func parseStream(data []byte, result *base.Result) error {
 	malformed := false
 	toolIndexes := make(map[int]struct{})
 
-	for _, event := range events {
-		root, err := protocolutil.Object(event.Data)
-		if err != nil {
+	for _, event := range decoded {
+		if event.Object == nil {
 			malformed = true
 			continue
 		}
+		root := event.Object
 		valid++
 		eventType := protocolutil.String(root["type"])
 		if eventType == "" {
-			eventType = event.Event
+			eventType = event.Name
 		}
 		switch eventType {
 		case "message_start":
@@ -174,7 +180,14 @@ func parseStream(data []byte, result *base.Result) error {
 	}
 	// The conversation is read from the folded message, so a stream and the
 	// same answer without streaming yield the same conversation.
-	appendResponseConversation(foldStream(events).message, result)
+	fold := foldStreamDecoded(decoded, markerErr)
+	if exchange != nil {
+		exchange.StreamState = &cachedStream{events: events, fold: fold}
+		exchange.ResponseRoot = fold.message
+		exchange.StopReason = fold.stopReason()
+		exchange.ResponseParsed = true
+	}
+	appendResponseConversation(fold.message, result)
 	return nil
 }
 

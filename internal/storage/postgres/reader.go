@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"llmapi-logger/internal/captureblock"
 )
 
 const stageOrderSQL = `CASE stage
@@ -31,6 +33,7 @@ func (store *Store) HasAudits(ctx context.Context) (bool, error) {
 	}
 	var exists bool
 	if err := store.readerDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM audit_records)
+    OR EXISTS (SELECT 1 FROM audit_inflight)
     OR EXISTS (SELECT 1 FROM integrity_events)
     OR EXISTS (SELECT 1 FROM archive_segments)`).Scan(&exists); err != nil {
 		return false, fmt.Errorf("postgres: check audits: %w", err)
@@ -72,24 +75,43 @@ WHERE audit_id = $1`, auditID), &snapshot.Audit); err != nil {
 		return Snapshot{}, fmt.Errorf("postgres: read audit snapshot: %w", err)
 	}
 
-	if snapshot.Stages, err = readStages(ctx, transaction, auditID); err != nil {
-		return Snapshot{}, err
-	}
-	if snapshot.Headers, err = readHeaders(ctx, transaction, auditID); err != nil {
-		return Snapshot{}, err
-	}
-	block, err := readHeaderBlockEvidence(ctx, transaction, auditID)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if block != nil {
-		snapshot.HeaderBlock = &HeaderBlock{Compression: block.Compression, PlaintextLength: block.PlaintextLength, DataEnc: block.DataEnc}
-	}
-	if snapshot.Bodies, err = readBodies(ctx, transaction, auditID); err != nil {
-		return Snapshot{}, err
-	}
-	if snapshot.Chunks, err = readChunks(ctx, transaction, auditID); err != nil {
-		return Snapshot{}, err
+	if snapshot.Audit.CaptureVersion == CaptureVersion3 {
+		captureBlock, err := readCaptureBlock(ctx, transaction, auditID)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		snapshot.CaptureBlock = captureBlock
+		if captureBlock != nil {
+			meta, err := captureblock.DecodeMeta(auditID, snapshot.Audit.StartedAtNS, captureBlock.MetaBin)
+			if err != nil {
+				return Snapshot{}, fmt.Errorf("postgres: decode capture v3 snapshot meta: %w", err)
+			}
+			snapshot.Stages = stagesFromCaptureMeta(auditID, meta)
+			snapshot.Bodies = meta.Bodies
+		}
+		if snapshot.Chunks, err = readChunks(ctx, transaction, auditID); err != nil {
+			return Snapshot{}, err
+		}
+	} else {
+		if snapshot.Stages, err = readStages(ctx, transaction, auditID); err != nil {
+			return Snapshot{}, err
+		}
+		if snapshot.Headers, err = readHeaders(ctx, transaction, auditID); err != nil {
+			return Snapshot{}, err
+		}
+		block, err := readHeaderBlockEvidence(ctx, transaction, auditID)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if block != nil {
+			snapshot.HeaderBlock = &HeaderBlock{Compression: block.Compression, PlaintextLength: block.PlaintextLength, DataEnc: block.DataEnc}
+		}
+		if snapshot.Bodies, err = readBodies(ctx, transaction, auditID); err != nil {
+			return Snapshot{}, err
+		}
+		if snapshot.Chunks, err = readChunks(ctx, transaction, auditID); err != nil {
+			return Snapshot{}, err
+		}
 	}
 	if err := transaction.Commit(); err != nil {
 		return Snapshot{}, fmt.Errorf("postgres: commit snapshot: %w", err)

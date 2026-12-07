@@ -16,6 +16,10 @@ import (
 // says.
 func (session *Session) finish() error {
 	session.mu.Lock()
+	if session.isV3Locked() {
+		session.mu.Unlock()
+		return session.finishV3()
+	}
 	session.committing = true
 	if session.forwardStatus == storage.ForwardInProgress {
 		if session.request != nil && session.request.Err() != nil && !session.responseLogicallyCompleteLocked() {

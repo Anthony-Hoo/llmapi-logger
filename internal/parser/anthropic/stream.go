@@ -53,6 +53,11 @@ type streamFold struct {
 	problem error
 }
 
+type cachedStream struct {
+	events []base.SSEEvent
+	fold   streamFold
+}
+
 // foldStream folds decoded Messages events. Text, thinking and signature
 // deltas append to their block's field, input_json_delta text becomes the
 // block's input (the parsed object, or the text itself when it is not a JSON
@@ -60,6 +65,10 @@ type streamFold struct {
 // aggregate is the body the same answer has without streaming.
 func foldStream(events []base.SSEEvent) streamFold {
 	decoded, markerErr := streamevidence.DecodeEvents(events)
+	return foldStreamDecoded(decoded, markerErr)
+}
+
+func foldStreamDecoded(decoded []streamevidence.Event, markerErr error) streamFold {
 	fold := streamFold{message: map[string]any{}, residue: streamevidence.NewResidue(), problem: markerErr}
 	blocks := make(map[int]map[string]any)
 	blockStart := make(map[int]int)

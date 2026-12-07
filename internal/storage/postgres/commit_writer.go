@@ -122,7 +122,7 @@ SELECT 'b', stage FROM body_streams WHERE audit_id = $1`, auditID)
 // When a recorded capture failure marked the audit failed, a checkpoint may
 // be missing. Parts whose rows are absent are skipped, as the legacy writes
 // would have failed one by one, and finalizeIncompleteCapture reconciles.
-func applyCommit(transaction dbTransaction, commit *commitWrite, signer *security.IntegritySigner) error {
+func applyCommit(transaction dbTransaction, caches *writerCaches, commit *commitWrite, signer *security.IntegritySigner) error {
 	auditID := commit.Finish.AuditID
 	var ended sql.NullInt64
 	var captureStatus string
@@ -241,7 +241,7 @@ WHERE audit_id = $2 AND stage = $1 AND source_stage <> $1`, name, auditID); err 
 	if err := insertChunkRows(transaction, auditID, commit.Chunks, keep); err != nil {
 		return err
 	}
-	return finishAudit(transaction, &commit.Finish, signer, commit.DedupInDB)
+	return finishAudit(transaction, caches, &commit.Finish, signer, commit.DedupInDB)
 }
 
 // stageFinishOf is the FinishStage a legacy session sends for the stage;
@@ -290,6 +290,14 @@ func cloneAuditCommit(commit AuditCommit) *commitWrite {
 		FinalAttempt:   commit.FinalAttempt,
 		PayloadBytes:   commit.PayloadBytes,
 	}}
+	if commit.CaptureBlock != nil {
+		blk := cloneCaptureBlock(*commit.CaptureBlock)
+		owned.CaptureBlock = &blk
+	}
+	if commit.Record != nil {
+		rec := cloneAuditRecord(*commit.Record)
+		owned.Record = &rec
+	}
 	for index, stage := range commit.Stages {
 		stage.Stage = cloneHTTPStage(stage.Stage)
 		stage.ContentType = cloneString(stage.ContentType)

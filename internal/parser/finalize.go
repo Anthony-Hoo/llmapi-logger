@@ -9,6 +9,7 @@ import (
 
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/parser/handover"
+	"llmapi-logger/internal/security"
 	"llmapi-logger/internal/storage"
 )
 
@@ -36,13 +37,23 @@ func (worker *Worker) finalize(ctx, jobCtx context.Context, audit storage.Parser
 // its every check, the content headers and the allowlisted inbound headers
 // with the rule of the capture version, the response status code.
 func (worker *Worker) inputFromEvidence(audit storage.ParserAudit, evidence *handover.Evidence) (Input, error) {
-	request, _, requestErr := worker.memoryBody(audit.AuditID, storage.StageRequestReceived, evidence.CaptureVersion, evidence.Request)
-	response, statusCode, responseErr := worker.memoryBody(audit.AuditID, storage.StageResponseReceived, evidence.CaptureVersion, evidence.Response)
-	// After the bodies: the version 2 selection clears the request's Header
-	// fields it was given.
-	headers, err := worker.memoryRequestHeaders(audit.AuditID, evidence, worker.headerNames())
-	if err != nil {
+	input, headerErr, bodyErr := buildInputFromEvidence(worker.cipher, audit, evidence, worker.headerNames(), true)
+	if headerErr != nil {
 		worker.logger.Warn("parser request headers load failed", "audit_id", audit.AuditID, "error_code", "request_headers_load_failed")
+	}
+	return input, bodyErr
+}
+
+// buildInputFromEvidence builds Input from in-memory handover evidence. When
+// clearHeaders is false (used by InlineParseAndNormalize so a fallback path
+// still sees intact evidence), version 2 header byte slices are left untouched.
+func buildInputFromEvidence(cipher security.Cipher, audit storage.ParserAudit, evidence *handover.Evidence, headerNames []string, clearHeaders bool) (Input, error, error) {
+	request, _, requestErr := memoryBodyWith(cipher, audit.AuditID, storage.StageRequestReceived, evidence.CaptureVersion, evidence.Request)
+	response, statusCode, responseErr := memoryBodyWith(cipher, audit.AuditID, storage.StageResponseReceived, evidence.CaptureVersion, evidence.Response)
+	// After the bodies: the version 2 selection clears the request's Header
+	// fields it was given when clearHeaders is true.
+	headers, headerErr := memoryRequestHeadersWith(cipher, audit.AuditID, evidence, headerNames, clearHeaders)
+	if headerErr != nil {
 		headers = nil
 	}
 	return Input{
@@ -53,11 +64,11 @@ func (worker *Worker) inputFromEvidence(audit storage.ParserAudit, evidence *han
 		Response:   response,
 		StatusCode: statusCode,
 		Headers:    headers,
-	}, errors.Join(requestErr, responseErr)
+	}, headerErr, errors.Join(requestErr, responseErr)
 }
 
 // memoryBody is loadBody on a handed-over stage.
-func (worker *Worker) memoryBody(auditID, stageName string, captureVersion int, stage handover.Stage) (BodySource, *int, error) {
+func memoryBodyWith(cipher security.Cipher, auditID, stageName string, captureVersion int, stage handover.Stage) (BodySource, *int, error) {
 	if !stage.Present {
 		return BodySource{}, nil, nil
 	}
@@ -66,7 +77,7 @@ func (worker *Worker) memoryBody(auditID, stageName string, captureVersion int, 
 		return BodySource{}, statusCode, nil
 	}
 	source := BodySource{Present: true, Complete: true}
-	if captureVersion == storage.CaptureVersion2 {
+	if captureVersion >= storage.CaptureVersion2 {
 		// The values the stage row stores (C.6) are chosen from these fields
 		// by this function.
 		contentType, contentEncoding := headerblock.ContentHeaders(stage.Headers)
@@ -76,7 +87,7 @@ func (worker *Worker) memoryBody(auditID, stageName string, captureVersion int, 
 		if contentEncoding != nil {
 			source.ContentEncoding = *contentEncoding
 		}
-	} else if err := worker.decryptContentHeaders(auditID, stageName, contentHeaderRows(stage.HeaderRows), &source); err != nil {
+	} else if err := decryptContentHeadersWith(cipher, auditID, stageName, contentHeaderRows(stage.HeaderRows), &source); err != nil {
 		source.Complete = false
 		source.ErrorCode = "capture_integrity_error"
 		return source, statusCode, err
@@ -103,13 +114,13 @@ func contentHeaderRows(rows []storage.HTTPHeader) []storage.HTTPHeader {
 // memoryRequestHeaders is loadRequestHeaders on handed-over evidence: version
 // 1 decrypts the sealed rows the allowlist selects, in the query's order;
 // version 2 filters the Header fields as an opened block is filtered.
-func (worker *Worker) memoryRequestHeaders(auditID string, evidence *handover.Evidence, names []string) (http.Header, error) {
+func memoryRequestHeadersWith(cipher security.Cipher, auditID string, evidence *handover.Evidence, names []string, clearValues bool) (http.Header, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
-	if evidence.CaptureVersion == storage.CaptureVersion2 {
+	if evidence.CaptureVersion >= storage.CaptureVersion2 {
 		values := headerblock.Flatten([]headerblock.Stage{{Name: storage.StageRequestReceived, Headers: evidence.Request.Headers}})
-		return selectAllowlisted(values, names), nil
+		return selectAllowlistedWithClear(values, names, clearValues), nil
 	}
 	allowed := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -127,7 +138,7 @@ func (worker *Worker) memoryRequestHeaders(auditID string, evidence *handover.Ev
 		}
 	}
 	sortHeaderRows(rows, func(index int) (string, int) { return rows[index].Name, rows[index].ValueIndex })
-	return worker.decryptRequestHeaderRows(auditID, rows)
+	return decryptRequestHeaderRowsWith(cipher, auditID, rows)
 }
 
 // sortHeaderRows orders rows as the stores' queries do: lower-case name, then

@@ -807,7 +807,8 @@ func TestPostgresArchiveRemovalKeepsTheActiveConversation(t *testing.T) {
 		t.Fatalf("the active turn reads differently after the removal:\nbefore %s\nafter  %s", before, after)
 	}
 	if orphans := env.count(`SELECT COUNT(*) FROM content_objects AS c WHERE
-NOT EXISTS (SELECT 1 FROM turns AS t WHERE t.request_envelope_hash = c.object_hash OR t.response_envelope_hash = c.object_hash)
+c.v3_ref_count = 0
+AND NOT EXISTS (SELECT 1 FROM turns AS t WHERE t.request_envelope_hash = c.object_hash OR t.response_envelope_hash = c.object_hash)
 AND NOT EXISTS (SELECT 1 FROM turn_context_ops AS o WHERE o.object_hash = c.object_hash)
 AND NOT EXISTS (SELECT 1 FROM turn_response_items AS i WHERE i.object_hash = c.object_hash)`); orphans != 0 {
 		t.Fatalf("%d content objects nothing references", orphans)

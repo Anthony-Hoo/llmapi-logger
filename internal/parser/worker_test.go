@@ -104,14 +104,14 @@ func TestParsedResultPlaintextOmitsConversationWhenTurnGraphOwnsIt(t *testing.T)
 	clear(fallback)
 	full := &auditmodel.PreparedTurn{RequestLayout: auditmodel.LayoutOpenAIChatRequest, ResponseLayout: auditmodel.LayoutMarkerEnvelope}
 	compacted, generated := parsedResultPlaintext(result, full)
-	if generated || bytes.Contains(compacted, []byte("conversation-canary")) {
-		t.Fatalf("content-addressed plaintext = %s generated=%v", compacted, generated)
+	if generated || compacted != nil {
+		t.Fatalf("content-addressed plaintext = %s generated=%v, want nil", compacted, generated)
 	}
 	// A turn without a response and a conversation without response
 	// messages: nothing is left for the turn not to rebuild.
 	requestOnly := &auditmodel.PreparedTurn{RequestLayout: auditmodel.LayoutOpenAIChatRequest, ResponseLayout: auditmodel.LayoutNone}
-	if plain, _ := parsedResultPlaintext(result, requestOnly); bytes.Contains(plain, []byte("conversation-canary")) || bytes.Contains(plain, []byte(PartialResponseMessagesKey)) {
-		t.Fatalf("request-only plaintext without response messages = %s", plain)
+	if plain, _ := parsedResultPlaintext(result, requestOnly); plain != nil {
+		t.Fatalf("request-only plaintext without response messages = %s, want nil", plain)
 	}
 }
 
@@ -180,17 +180,24 @@ func TestPersistResultCompressesFallbackConversationOnly(t *testing.T) {
 		name       string
 		prepared   *auditmodel.PreparedTurn
 		compressed bool
+		expectNil  bool
 	}{
 		// No verified turn: the conversation is embedded and worth compressing.
 		{name: "fallback", compressed: true},
-		// A verified turn owns the conversation; the summary stays plain.
-		{name: "summary", prepared: &auditmodel.PreparedTurn{}},
+		// A verified turn owns the conversation; parsed_json_enc is omitted (NULL).
+		{name: "summary", prepared: &auditmodel.PreparedTurn{RequestLayout: auditmodel.LayoutOpenAIChatRequest, ResponseLayout: auditmodel.LayoutMarkerEnvelope}, expectNil: true},
 	} {
 		result := Result{Status: StatusPartial, Conversation: view, ParsedJSON: []byte(`{"status":"partial"}`)}
 		if _, err := worker.persistResult(context.Background(), audit, nil, result, test.prepared); err != nil {
 			t.Fatal(err)
 		}
 		saved := <-store.saved
+		if test.expectNil {
+			if saved.ParsedJSONEnc != nil {
+				t.Fatalf("%s: expected nil ParsedJSONEnc for verified turn, got %d bytes", test.name, len(saved.ParsedJSONEnc))
+			}
+			continue
+		}
 		payload, err := cipher.Decrypt(aad, saved.ParsedJSONEnc)
 		if err != nil {
 			t.Fatal(err)

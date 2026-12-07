@@ -30,7 +30,7 @@ func TestPrepareItemsDeduplicatesBeforeSeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := sealCandidates(cipher, encoder, objects, nil, nil); err != nil {
+	if _, _, err := sealCandidates(cipher, encoder, objects, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(objects) != 1 || len(refs) != 2 || cipher.encryptions != 2 {

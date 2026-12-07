@@ -144,7 +144,7 @@ func (session *Session) evidenceLocked(commit *storage.AuditCommit, persisted st
 			continue
 		}
 		stage := handover.Stage{Present: true, StatusCode: cloneInt(committed.Stage.StatusCode)}
-		if evidence.CaptureVersion == storage.CaptureVersion2 {
+		if evidence.CaptureVersion >= storage.CaptureVersion2 {
 			stage.Headers = capture.headerFields
 		} else {
 			for _, group := range capture.groups {
@@ -164,6 +164,29 @@ func (session *Session) evidenceLocked(commit *storage.AuditCommit, persisted st
 		*target.stage = stage
 	}
 	return evidence, true
+}
+
+func (session *Session) handOverV3(commit *storage.AuditCommit, persisted storage.AuditFinish, stages map[string]storage.StageCommit) {
+	submit := session.manager.handoverFunc()
+	if submit == nil {
+		if session.notify != nil {
+			_ = session.notify(session.auditID)
+		}
+		return
+	}
+	// Populate temporary StageCommit slice on a copy so evidenceLocked /
+	// jobLocked share 100% of the exact same handover logic.
+	view := *commit
+	view.Stages = make([]storage.StageCommit, 0, len(stages))
+	for _, name := range stageNamesInOrder {
+		if st, ok := stages[name]; ok {
+			view.Stages = append(view.Stages, st)
+		}
+	}
+	session.mu.Lock()
+	job := session.jobLocked(&view, persisted)
+	session.mu.Unlock()
+	_ = submit(job)
 }
 
 func committedStage(commit *storage.AuditCommit, name string) *storage.StageCommit {

@@ -143,7 +143,7 @@ func TestListUserAgentIsTheSameForBothCaptureVersions(t *testing.T) {
 	tampered[0].UserAgentEnc = append([]byte(nil), tampered[0].UserAgentEnc...)
 	tampered[0].UserAgentEnc[len(tampered[0].UserAgentEnc)-1] ^= 1
 	unknown := append([]sqlite.AuditListRow(nil), v2Rows[2])
-	unknown[0].CaptureVersion = 3
+	unknown[0].CaptureVersion = 99
 	for _, rows := range [][]sqlite.AuditListRow{tampered, unknown} {
 		service, err := New(&fakeStore{healthy: true, listPage: sqlite.AuditListPage{Rows: rows}}, cipher)
 		if err != nil {

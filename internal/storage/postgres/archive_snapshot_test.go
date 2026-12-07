@@ -553,3 +553,152 @@ func TestArchiveSnapshotBundlesHeaderShapes(t *testing.T) {
 		t.Fatalf("v2 user agent = %+v", v2.Audit.UserAgent)
 	}
 }
+
+// TestArchiveSnapshotExportsVerifiableV3Bundles verifies that capture version 3
+// audits (audit_capture_blocks, turns.refs_bin, inline response_envelope_enc,
+// zstd objects/chunks, and single-event audit_finalized integrity chains)
+// export into frozen Cold Archive v1 bundles, pass bundle.Reverify and
+// reverifyArchiveEvents, and exclude tampered v3 members without aborting
+// healthy members.
+func TestArchiveSnapshotExportsVerifiableV3Bundles(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openSignedStore(t)
+	cipher := v2TestCipher(t)
+	root := t.TempDir()
+
+	msg1 := map[string]any{"role": "user", "content": "v3 archive question one"}
+	msg2 := map[string]any{"role": "assistant", "content": "v3 archive answer one"}
+	msg3 := map[string]any{"role": "user", "content": "v3 archive follow-up question"}
+
+	t1 := prepareV3Turn(t, store, cipher, "arch-v3-root", "", "arch-resp-1", 1000, []map[string]any{msg1}, "v3 archive answer one")
+	req1 := makeV3TestAudit(t, cipher, "arch-v3-root", 900, 1000, &t1, true, false, []byte(`{"messages":[1]}`))
+	if _, err := store.CommitAndFinalizeAudit(ctx, req1); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit arch-v3-root: %v", err)
+	}
+
+	t2 := prepareV3Turn(t, store, cipher, "arch-v3-child", "arch-resp-1", "arch-resp-2", 2000, []map[string]any{msg1, msg2, msg3}, "v3 archive answer two")
+	req2 := makeV3TestAudit(t, cipher, "arch-v3-child", 1900, 2000, &t2, true, false, []byte(`{"messages":[1,2,3]}`))
+	if _, err := store.CommitAndFinalizeAudit(ctx, req2); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit arch-v3-child: %v", err)
+	}
+
+	// Turnless abnormal v3 audit with retained zstd raw chunks + capture_finalized + reconstruction_failed.
+	abnBody := bytes.Repeat([]byte(`{"error":"upstream timeout detail"}`), 16)
+	abnReq := makeV3TestAudit(t, cipher, "arch-v3-abn", 2900, 3000, nil, false, true, abnBody)
+	if _, err := store.CommitAudit(ctx, AuditCommit{
+		CaptureVersion: CaptureVersion3,
+		Record:         &abnReq.Record,
+		Finish:         abnReq.Finish,
+		CaptureBlock:   &abnReq.CaptureBlock,
+		Chunks:         abnReq.Chunks,
+	}); err != nil {
+		t.Fatalf("CommitAudit arch-v3-abn: %v", err)
+	}
+	if claimed, err := store.ClaimPendingParse(ctx, "arch-v3-abn"); err != nil || !claimed {
+		t.Fatalf("ClaimPendingParse arch-v3-abn: claimed=%v err=%v", claimed, err)
+	}
+	errCode := "reconstruction_failed"
+	if err := store.SaveParsedAudit(ctx, ParsedAudit{
+		Result: ParsedResult{
+			AuditID:       "arch-v3-abn",
+			ParserName:    "openai.chat_completions",
+			ParserVersion: "3",
+			Status:        ParseError,
+			ErrorCode:     &errCode,
+			ParsedAtNS:    3001,
+		},
+	}); err != nil {
+		t.Fatalf("SaveParsedAudit arch-v3-abn: %v", err)
+	}
+
+	// Verify both turns stored inline response envelopes and refs_bin in PG.
+	var inlineCount, refsCount int
+	if err := store.readerDB.QueryRow(`
+SELECT COUNT(*) FILTER (WHERE response_envelope_enc IS NOT NULL),
+       COUNT(*) FILTER (WHERE refs_bin IS NOT NULL)
+FROM turns WHERE audit_id IN ('arch-v3-root', 'arch-v3-child')`).Scan(&inlineCount, &refsCount); err != nil {
+		t.Fatal(err)
+	}
+	if inlineCount != 2 || refsCount != 2 {
+		t.Fatalf("v3 turns inline=%d refs_bin=%d, want 2/2", inlineCount, refsCount)
+	}
+
+	// Verify reverifyArchiveEvents directly inside a snapshot for all 3 v3 audits.
+	snap, err := store.OpenArchiveSnapshot(ctx, ArchiveSnapshotOptions{Cipher: cipher, Fingerprinter: archiveTestKeys(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"arch-v3-root", "arch-v3-child", "arch-v3-abn"} {
+		hasTurn := id != "arch-v3-abn"
+		events, err := snap.reverifyArchiveEvents(id, hasTurn)
+		if err != nil {
+			_ = snap.Close()
+			t.Fatalf("reverifyArchiveEvents(%s): %v", id, err)
+		}
+		if hasTurn {
+			if len(events) != 1 || events[0].EventType != integrityAuditFinalized {
+				_ = snap.Close()
+				t.Fatalf("reverifyArchiveEvents(%s) = %+v, want 1 audit_finalized", id, events)
+			}
+		} else if len(events) != 2 {
+			_ = snap.Close()
+			t.Fatalf("reverifyArchiveEvents(%s) = %+v, want capture_finalized + reconstruction_failed", id, events)
+		}
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export and bundle.Reverify the v3 conversation bundle (root + child).
+	var conversationID string
+	if err := store.readerDB.QueryRow(`SELECT conversation_id FROM turns WHERE audit_id = 'arch-v3-root'`).Scan(&conversationID); err != nil {
+		t.Fatal(err)
+	}
+	_, convExports, convForms := writeAndVerifyBundle(t, store, cipher, root,
+		bundle.Spec{Kind: archive.BundleConversation, Protocol: "openai", ConversationID: conversationID, Index: 1},
+		[]string{"arch-v3-root", "arch-v3-child"})
+	for _, id := range []string{"arch-v3-root", "arch-v3-child"} {
+		rec := convExports[id].Record
+		if rec.Headers.CaptureVersion != CaptureVersion3 || !rec.Headers.BlockPresent || len(rec.Timelines) != 1 {
+			t.Fatalf("%s v3 exported record headers=%+v timelines=%d", id, rec.Headers, len(rec.Timelines))
+		}
+		if rec.Turn == nil || convForms[id] != archive.ContextDelta {
+			t.Fatalf("%s v3 turn=%v form=%s", id, rec.Turn != nil, convForms[id])
+		}
+		if len(rec.IntegrityEvents) != 1 || rec.IntegrityEvents[0].EventType != integrityAuditFinalized {
+			t.Fatalf("%s v3 integrity events = %+v", id, rec.IntegrityEvents)
+		}
+	}
+	if p := convExports["arch-v3-child"].Record.Turn.Row.ParentTurnID; p == nil || *p != "arch-v3-root" {
+		t.Fatalf("arch-v3-child parent = %v, want arch-v3-root", p)
+	}
+
+	// Export and bundle.Reverify the abnormal turnless v3 audit with retained zstd raw chunks.
+	_, bucketExports, _ := writeAndVerifyBundle(t, store, cipher, root,
+		bundle.Spec{Kind: archive.BundleBucket, Protocol: "openai", Index: 1},
+		[]string{"arch-v3-abn"})
+	abnRec := bucketExports["arch-v3-abn"].Record
+	if abnRec.Headers.CaptureVersion != CaptureVersion3 || abnRec.Turn != nil || len(abnRec.RawChunks) != 1 {
+		t.Fatalf("arch-v3-abn export: ver=%d turn=%v chunks=%d", abnRec.Headers.CaptureVersion, abnRec.Turn != nil, len(abnRec.RawChunks))
+	}
+
+	// Tampering with audit_capture_blocks or turns.refs_bin excludes ONLY the
+	// tampered member via event_payload while healthy members still export.
+	mustExecWriter(t, store, `UPDATE audit_capture_blocks SET sealed_len = sealed_len + 1 WHERE audit_id = 'arch-v3-root'`)
+	mustExecWriter(t, store, `UPDATE turns SET response_envelope_len = response_envelope_len + 1 WHERE audit_id = 'arch-v3-child'`)
+	tamperSnap, err := store.OpenArchiveSnapshot(ctx, ArchiveSnapshotOptions{Cipher: cipher, Fingerprinter: archiveTestKeys(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tamperSnap.Close()
+	for _, id := range []string{"arch-v3-root", "arch-v3-child"} {
+		_, err := tamperSnap.Export(id, 1)
+		var excluded *ArchiveMemberError
+		if !errors.As(err, &excluded) || excluded.Reason != ArchiveReasonEventPayload {
+			t.Fatalf("tampered %s export = %v, want ArchiveReasonEventPayload", id, err)
+		}
+	}
+	if _, err := tamperSnap.Export("arch-v3-abn", 1); err != nil {
+		t.Fatalf("healthy arch-v3-abn export failed after sibling tamper: %v", err)
+	}
+}

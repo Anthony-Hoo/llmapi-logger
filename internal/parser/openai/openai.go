@@ -10,6 +10,7 @@ import (
 	base "llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/policyclass"
 	"llmapi-logger/internal/parser/protocolutil"
+	"llmapi-logger/internal/parser/streamevidence"
 )
 
 const (
@@ -40,7 +41,8 @@ func (implementation *Parser) Name() string    { return implementation.name }
 func (implementation *Parser) Version() string { return version }
 
 func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Result {
-	result := base.Result{Status: base.StatusOK}
+	exchange := &base.ParsedExchange{}
+	result := base.Result{Status: base.StatusOK, Exchange: exchange}
 	parsedSides := 0
 	partial := false
 
@@ -50,13 +52,14 @@ func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Re
 			partial = true
 		} else {
 			parsedSides++
+			exchange.RequestRoot = root
 			parseRequest(root, implementation.name, &result)
 		}
 	}
 
 	if input.Response.Present {
 		if base.LooksLikeSSE(input.Response.ContentType, input.Response.Data) {
-			if err := parseStream(input.Response.Data, implementation.name, &result); err != nil {
+			if err := parseStream(input.Response.Data, implementation.name, &result, exchange); err != nil {
 				partial = true
 			} else {
 				parsedSides++
@@ -69,6 +72,8 @@ func (implementation *Parser) Parse(_ context.Context, input base.Input) base.Re
 				parsedSides++
 				observed := false
 				result.ObservedStream = &observed
+				exchange.ResponseRoot = root
+				exchange.ResponseParsed = true
 				parseResponse(root, implementation.name, &result)
 			}
 		}
@@ -140,11 +145,12 @@ func parseResponseFields(root map[string]any, result *base.Result) {
 	}
 }
 
-func parseStream(data []byte, parserName string, result *base.Result) error {
+func parseStream(data []byte, parserName string, result *base.Result, exchange *base.ParsedExchange) error {
 	events, tailClosed := base.DecodeSSEWithStatus(data)
 	if len(events) == 0 {
 		return errors.New("openai parser: empty SSE")
 	}
+	decoded, markerErr := streamevidence.DecodeEvents(events)
 	observed := true
 	result.ObservedStream = &observed
 	terminal := false
@@ -152,17 +158,16 @@ func parseStream(data []byte, parserName string, result *base.Result) error {
 	malformed := false
 	toolKeys := make(map[string]struct{})
 
-	for _, event := range events {
-		payload := strings.TrimSpace(string(event.Data))
-		if payload == "[DONE]" {
-			terminal = true
-			continue
-		}
-		root, err := protocolutil.Object(event.Data)
-		if err != nil {
+	for _, event := range decoded {
+		if event.Object == nil {
+			if strings.TrimSpace(string(event.Data)) == "[DONE]" {
+				terminal = true
+				continue
+			}
 			malformed = true
 			continue
 		}
+		root := event.Object
 		validEvents++
 		parseResponseFields(root, result)
 
@@ -206,17 +211,29 @@ func parseStream(data []byte, parserName string, result *base.Result) error {
 	}
 	// The conversation is read from the folded body, so a stream and the
 	// same answer without streaming yield the same conversation.
-	appendResponseConversation(foldStream(events, parserName).body, parserName, result)
+	fold := foldStreamDecoded(decoded, markerErr, parserName)
+	if exchange != nil {
+		exchange.StreamState = &cachedStream{events: events, fold: fold}
+		exchange.ResponseRoot = fold.body
+		exchange.StopReason = fold.stopReason
+		exchange.ResponseParsed = true
+	}
+	appendResponseConversation(fold.body, parserName, result)
 	return nil
 }
 
 // foldStream folds the events of one stream into the endpoint's non-stream
 // body.
 func foldStream(events []base.SSEEvent, parserName string) streamFold {
+	decoded, markerErr := streamevidence.DecodeEvents(events)
+	return foldStreamDecoded(decoded, markerErr, parserName)
+}
+
+func foldStreamDecoded(decoded []streamevidence.Event, markerErr error, parserName string) streamFold {
 	if parserName == Responses || parserName == ResponsesCompact {
-		return foldResponsesStream(events)
+		return foldResponsesStreamDecoded(decoded, markerErr)
 	}
-	return foldChatStream(events)
+	return foldChatStreamDecoded(decoded, markerErr)
 }
 
 func applyUsage(usage map[string]any, result *base.Result) {

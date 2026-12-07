@@ -138,6 +138,7 @@ func saveKeyedGraphTestTurn(t *testing.T, store *Store, cipher security.Cipher, 
 		RequestOriginal:  map[string]any{"model": "model-example", "items": requestValues},
 		ResponseOriginal: map[string]any{"id": responseID, "items": responseValues},
 		ResponseID:       responseID, ConversationKey: conversationKey, CreatedAtNS: createdAtNS,
+		UseLegacyGZIP:    true,
 	}, cipher)
 	if err != nil {
 		t.Fatalf("prepare %s: %v", auditID, err)

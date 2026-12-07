@@ -238,6 +238,13 @@ func TestSpecificationCheckFails(t *testing.T) {
 	if err := CheckSchema(added); !errors.Is(err, ErrCoverage) || !strings.Contains(err.Error(), "http_stages.archive_probe") {
 		t.Fatalf("added column: %v", err)
 	}
+	addedAlt := clone()
+	if err := parseMigration(`ALTER TABLE audit_capture_blocks ADD COLUMN extra_v3_col BYTEA;`, &addedAlt); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSchema(addedAlt); !errors.Is(err, ErrCoverage) || !strings.Contains(err.Error(), "audit_capture_blocks.extra_v3_col") {
+		t.Fatalf("added alternate storage column: %v", err)
+	}
 	child := clone()
 	if err := parseMigration(`CREATE TABLE archive_probe_child (audit_id TEXT REFERENCES audit_records(audit_id));`, &child); err != nil {
 		t.Fatal(err)

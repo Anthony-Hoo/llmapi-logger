@@ -92,15 +92,18 @@ func TestCompactDetailGrowthIsIncremental(t *testing.T) {
 	total := 0
 	legacyTotal := 0
 	previous := 0
+	var prevChain *PrevDetailChain
 	for i := 1; i <= 128; i++ {
 		detail.Items = append(detail.Items, Item{Index: i - 1, Category: CategoryUser, Kind: "text", Tokens: 256, Summary: fmt.Sprintf("message %04d %s", i, strings.Repeat("x", 148))})
 		detail.ItemFPRs = append(detail.ItemFPRs, fmt.Sprintf("%064x", i))
-		sealed, _, nodes, err := codec.SealDetailRow(context.Background(), fmt.Sprint(i), detail)
+		sealed, _, nodes, chain, err := codec.SealDetailRowWithPrev(context.Background(), fmt.Sprint(i), detail, prevChain, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(nodes) != 1 && i != 1 {
-			t.Fatalf("turn %d persisted %d nodes", i, len(nodes))
+		chainCopy := chain
+		prevChain = &chainCopy
+		if len(nodes) > 1 && i != 1 {
+			t.Fatalf("turn %d persisted %d nodes, want <= 1", i, len(nodes))
 		}
 		legacy, _ := json.Marshal(detail)
 		legacyTotal += len(legacy) + security.NonceSize + 16
@@ -122,10 +125,12 @@ func TestCompactDetailGrowthIsIncremental(t *testing.T) {
 		}
 	}
 	if legacyTotal < total*10 {
-		t.Fatalf("expected >10x reduction at128: legacy=%d compact=%d", legacyTotal, total)
+		t.Fatalf("expected >10x reduction at 128: legacy=%d compact=%d", legacyTotal, total)
 	}
-	if len(store.objects) != 129 {
-		t.Fatalf("objects %d", len(store.objects))
+	// With AID2 inline small continuation deltas, consecutive small turns coalesce
+	// before flushing an external chunk node, so far fewer than 129 objects exist.
+	if len(store.objects) >= 129 || len(store.objects) < 2 {
+		t.Fatalf("expected inline continuation coalescing to produce 2..128 objects, got %d", len(store.objects))
 	}
 }
 func TestCompactDetailCapsAndCorruption(t *testing.T) {

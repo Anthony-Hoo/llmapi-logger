@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/protofixture"
 	"llmapi-logger/internal/storage/postgres"
@@ -452,8 +453,15 @@ func testRetentionShapes(t *testing.T, batch int) {
 		}
 		return exists
 	}
+	inlineResponseExists := func(hash []byte) bool {
+		var exists bool
+		if err := database.QueryRow(`SELECT EXISTS (SELECT 1 FROM turns WHERE response_envelope_hash = $1 AND response_envelope_enc IS NOT NULL)`, hash).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		return exists
+	}
 	for hash := range survivorObjects {
-		if !objectExists("content_objects", "object_hash", []byte(hash)) {
+		if !objectExists("content_objects", "object_hash", []byte(hash)) && !inlineResponseExists([]byte(hash)) {
 			t.Errorf("content object %s referenced by a survivor was collected", hex.EncodeToString([]byte(hash)))
 		}
 	}
@@ -616,6 +624,21 @@ func sideRetention(t *testing.T, database *sql.DB, auditID, first, second string
 			t.Fatal(err)
 		}
 		states = append(states, state)
+	}
+	if len(states) == 0 {
+		var started int64
+		var metaBin []byte
+		if err := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, auditID).Scan(&started, &metaBin); err == nil {
+			meta, decErr := captureblock.DecodeMeta(auditID, started, metaBin)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			for _, b := range meta.Bodies {
+				if b.Stage == first || b.Stage == second {
+					states = append(states, b.RetentionState)
+				}
+			}
+		}
 	}
 	if len(states) == 2 && states[0] == states[1] {
 		return states[0]

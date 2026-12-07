@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"llmapi-logger/internal/captureblock"
+	"llmapi-logger/internal/storage"
 )
 
 // A verified Messages audit is stored as a content-addressed turn: the raw
@@ -92,7 +95,7 @@ SELECT
     (SELECT COUNT(*) FROM body_chunks),
     (SELECT COUNT(*) FROM content_objects WHERE kind = 'user_message'),
     (SELECT COUNT(*) FROM conversations),
-    (SELECT MAX(octet_length(parsed_json_enc)) FROM parsed_results),
+    COALESCE((SELECT MAX(octet_length(parsed_json_enc)) FROM parsed_results), 0),
     (SELECT COALESCE(parent_turn_id, '') FROM turns WHERE audit_id = $1),
     (SELECT conversation_id FROM turns WHERE audit_id = $2),
     (SELECT conversation_id FROM turns WHERE audit_id = $3)
@@ -100,6 +103,30 @@ SELECT
 		&largestParsedJSON, &thirdParent, &firstConversation, &otherConversation); err != nil {
 		t.Fatal(err)
 	}
+	v3Rows, err := database.Query(`SELECT a.audit_id, a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for v3Rows.Next() {
+		var aid string
+		var started int64
+		var metaBin []byte
+		if err := v3Rows.Scan(&aid, &started, &metaBin); err != nil {
+			v3Rows.Close()
+			t.Fatal(err)
+		}
+		meta, err := captureblock.DecodeMeta(aid, started, metaBin)
+		if err != nil {
+			v3Rows.Close()
+			t.Fatal(err)
+		}
+		for _, b := range meta.Bodies {
+			if b.RetentionState != storage.RetentionMetadata {
+				retainedBodies++
+			}
+		}
+	}
+	v3Rows.Close()
 	if turns != 4 || retainedBodies != 0 || chunks != 0 {
 		t.Fatalf("turns/retained bodies/chunks = %d/%d/%d", turns, retainedBodies, chunks)
 	}

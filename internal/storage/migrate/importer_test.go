@@ -80,7 +80,7 @@ func sourceFixture(t *testing.T) (string, []byte) {
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AQIDBA=="}},
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/synthetic.png"}},
 		}}
-		prepared, e := auditmodel.Prepare(auditmodel.Turn{AuditID: id, Protocol: "openai", ParserName: "openai.chat_completions", RequestLayout: auditmodel.LayoutOpenAIChatRequest, ResponseLayout: auditmodel.LayoutNone, RequestEnvelope: map[string]any{"model": "model-example"}, RequestItems: []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: message}}, RequestOriginal: map[string]any{"model": "model-example", "messages": []any{message}}, CreatedAtNS: 3}, cipher)
+		prepared, e := auditmodel.Prepare(auditmodel.Turn{AuditID: id, Protocol: "openai", ParserName: "openai.chat_completions", RequestLayout: auditmodel.LayoutOpenAIChatRequest, ResponseLayout: auditmodel.LayoutNone, RequestEnvelope: map[string]any{"model": "model-example"}, RequestItems: []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: message}}, RequestOriginal: map[string]any{"model": "model-example", "messages": []any{message}}, CreatedAtNS: 3, UseLegacyGZIP: true}, cipher)
 		if e != nil {
 			t.Fatal(e)
 		}

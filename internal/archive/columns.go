@@ -50,15 +50,32 @@ var ArchivedTables = []string{
 // archived (design 4.4).
 var DerivedTables = []string{"audit_analysis", "agent_spawn_hints", "analysis_detail_objects"}
 
+// AlternateStorageTables hold packed storage-v3 representations of evidence
+// that the archive exports under the frozen v1 schema (audit_capture_blocks
+// unpacks into http_stages, headers, body_streams, stream_timelines and
+// audit_records.request_uri). They are checked column-for-column by
+// CheckSchema without altering Cold Archive v1's ManifestTables.
+var AlternateStorageTables = []string{"audit_capture_blocks"}
+
+var alternateStorageColumns = map[string][]string{
+	"audit_capture_blocks": {
+		"audit_id", "meta_bin", "sealed_comp", "sealed_len", "sealed_enc",
+		"timeline_comp", "timeline_len", "timeline_enc",
+	},
+}
+
 // RootTables are the tables whose direct or indirect referrers must all be
 // archived or derived (J.1 step 3).
 var RootTables = []string{"audit_records", "turns", "content_objects", "binary_objects", "conversations"}
 
 const (
-	reasonStorageEncoding = "storage encoding of the ciphertext container; the plaintext and its length are archived"
-	reasonUpdatedAt       = "changes with every later turn of the conversation; not a property of one audit (Q7)"
-	noteContextOps        = "archived only in the delta request context; the digest covers the materialised refs instead (Q6)"
-	noteKey               = "key column given by the enclosing record"
+	reasonStorageEncoding  = "storage encoding of the ciphertext container; the plaintext and its length are archived"
+	reasonUpdatedAt        = "changes with every later turn of the conversation; not a property of one audit (Q7)"
+	reasonV3RefCount       = "internal storage v3 reference counter for content_objects GC; not a property of one audit"
+	reasonV3TurnRefs       = "packed storage v3 encoding of turn_context_ops and turn_response_items; the decoded ops and response items are archived"
+	reasonV3InlineEnvelope = "inline storage v3 encoding of small response_envelope objects; the decoded content object is archived"
+	noteContextOps         = "archived only in the delta request context; the digest covers the materialised refs instead (Q6)"
+	noteKey                = "key column given by the enclosing record"
 )
 
 // Columns is the column specification of E.3 and Q7: every column of every
@@ -150,6 +167,8 @@ func buildColumns() []Column {
 		"request_item_count", "response_item_count", "request_sequence_hash", "response_sequence_hash",
 		"request_reconstruction_hash", "response_reconstruction_hash", "reconstruction_status",
 		"previous_response_id", "response_id", "created_at_ns")
+	exclude("turns", reasonV3TurnRefs, "refs_bin")
+	exclude("turns", reasonV3InlineEnvelope, "response_envelope_comp", "response_envelope_len", "response_envelope_enc")
 
 	addOne("turn_context_ops", "turn_id", ClassArchived, "turn.turns.turn_id", noteKey)
 	for _, name := range []string{"op_index", "operation", "item_count", "slot", "object_hash", "semantic_hash"} {
@@ -169,6 +188,7 @@ func buildColumns() []Column {
 	exclude("content_objects", reasonStorageEncoding, "encoded_length")
 	addOne("content_objects", "data_enc", ClassArchived, "objects:content_object.data", "bound by object_hash, its content address")
 	addOne("content_objects", "created_at_ns", ClassArchived, "objects:content_object.created_at_ns", "first write time, shared by every audit that references the object")
+	exclude("content_objects", reasonV3RefCount, "v3_ref_count")
 
 	add("binary_objects", ClassDigest, "turn.binaries[].", "binary_hash", "media_type")
 	exclude("binary_objects", reasonStorageEncoding, "compression")
@@ -315,8 +335,31 @@ func CheckSchema(schema Schema) error {
 			}
 		}
 	}
+	for _, table := range AlternateStorageTables {
+		actual, ok := schema.Columns[table]
+		if !ok {
+			problems = append(problems, table+": alternate storage table missing from the schema")
+			continue
+		}
+		want := make(map[string]bool, len(alternateStorageColumns[table]))
+		for _, name := range alternateStorageColumns[table] {
+			want[name] = true
+		}
+		present := make(map[string]bool, len(actual))
+		for _, name := range actual {
+			present[name] = true
+			if !want[name] {
+				problems = append(problems, table+"."+name+": column not in the specification")
+			}
+		}
+		for name := range want {
+			if !present[name] {
+				problems = append(problems, table+"."+name+": specified column missing from the schema")
+			}
+		}
+	}
 	allowed := make(map[string]bool)
-	for _, table := range append(slices.Clone(ArchivedTables), DerivedTables...) {
+	for _, table := range append(append(slices.Clone(ArchivedTables), DerivedTables...), AlternateStorageTables...) {
 		allowed[table] = true
 	}
 	for _, table := range ReferringTables(schema.ForeignKeys) {

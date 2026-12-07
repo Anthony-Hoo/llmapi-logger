@@ -98,3 +98,18 @@ func TestRealisticBlockSize(t *testing.T) {
 		t.Fatalf("sealed block is %d bytes, above the 1 to 3 KB the design expects", len(enc))
 	}
 }
+
+func BenchmarkSealBlockV2Pooled(b *testing.B) {
+	c := testCipher(b)
+	stages := realisticStages()
+	if _, err := SealBlock(c, testAuditID, stages); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := SealBlock(c, testAuditID, stages); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -55,19 +55,29 @@ func asString(value any) string {
 }
 
 func asInt64(value any) (int64, bool) {
-	number, ok := value.(json.Number)
-	if !ok {
-		return 0, false
-	}
-	parsed, err := number.Int64()
-	if err != nil {
-		floating, ferr := number.Float64()
-		if ferr != nil || floating < 0 {
+	switch typed := value.(type) {
+	case json.Number:
+		parsed, err := typed.Int64()
+		if err != nil {
+			floating, ferr := typed.Float64()
+			if ferr != nil || floating < 0 {
+				return 0, false
+			}
+			return int64(floating), true
+		}
+		return parsed, true
+	case float64:
+		if typed < 0 {
 			return 0, false
 		}
-		return int64(floating), true
+		return int64(typed), true
+	case int64:
+		return typed, true
+	case int:
+		return int64(typed), true
+	default:
+		return 0, false
 	}
-	return parsed, true
 }
 
 // pick returns the first present key of an object (several spellings for

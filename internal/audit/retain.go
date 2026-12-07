@@ -1,6 +1,10 @@
 package audit
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"hash"
+
 	"llmapi-logger/internal/audit/staging"
 	"llmapi-logger/internal/storage"
 )
@@ -28,8 +32,21 @@ type heldChunk struct {
 	closed  bool
 	written bool
 	// staged is the index entry of the sealed chunk the stager took; data is
-	// then released.
-	staged *staging.Ref
+	// then released. digest caches sha256(plaintext) before release so a
+	// duplicate stage (e.g. request_sent after a body-interceptor pre-read
+	// spilled >stage_bytes) can verify equality and keep borrowing without
+	// spilling a second copy (R.1 #11).
+	staged    *staging.Ref
+	digest    [sha256.Size]byte
+	hasDigest bool
+}
+
+// stagedChunkVerifier tracks an in-progress chunk-level SHA-256 verification
+// by a borrowing duplicate stage against one staged chunk of its source.
+type stagedChunkVerifier struct {
+	srcChunk *heldChunk
+	hasher   hash.Hash
+	have     int64
 }
 
 // unifiedBody is the retention state of one stage body.
@@ -41,9 +58,10 @@ type unifiedBody struct {
 	// source is the stage this duplicate compares with and borrows from;
 	// borrowing is true while every byte so far equals the source's, and
 	// borrowEnd is where it stopped.
-	source    *bodyCapture
-	borrowing bool
-	borrowEnd int64
+	source       *bodyCapture
+	borrowing    bool
+	borrowEnd    int64
+	stagedVerify *stagedChunkVerifier
 	// duplicate is the stage that borrows from this source.
 	duplicate *bodyCapture
 	ownBytes  int64
@@ -74,6 +92,80 @@ func (held *unifiedBody) duplicateUse(chunk *heldChunk) (pending, needed bool) {
 	return false, chunk.offset < duplicate.borrowedPrefix()
 }
 
+// bodyDigestLocked returns the SHA-256 digest of body. For a borrowing
+// duplicate stage whose bytes matched its source and reached the same length,
+// it reuses the source's digest directly (single-pass SHA-256). Otherwise it
+// lazily backfills the borrowed prefix into body.digest once.
+func bodyDigestLocked(body *bodyCapture) []byte {
+	if body == nil {
+		return nil
+	}
+	if !body.digestLazy {
+		return body.digest.Sum(nil)
+	}
+	if body.unified != nil && body.unified.source != nil {
+		src := body.unified.source
+		if body.observedLength == src.observedLength && !src.digestLazy {
+			return src.digest.Sum(nil)
+		}
+		// Duplicate ended shorter than source (or source is still open):
+		// materialize digest over [0, body.observedLength) from source.
+		materializeDigestLocked(body, body.observedLength, nil)
+		return body.digest.Sum(nil)
+	}
+	body.digestLazy = false
+	return body.digest.Sum(nil)
+}
+
+// materializeDigestLocked populates body.digest with the borrowed prefix
+// [0, prefixEnd) from source plus extra tail bytes, clearing digestLazy.
+func materializeDigestLocked(body *bodyCapture, prefixEnd int64, tail []byte) {
+	if !body.digestLazy {
+		return
+	}
+	h := sha256.New()
+	if prefixEnd > 0 && body.unified != nil && body.unified.source != nil && body.unified.source.unified != nil {
+		src := body.unified.source.unified
+		const step = 1 << 20
+		var buf []byte
+		for pos := int64(0); pos < prefixEnd; {
+			end := min(pos+step, prefixEnd)
+			buf = buf[:0]
+			var ok bool
+			buf, ok = src.read(buf, pos, end)
+			if !ok {
+				body.hashComplete = false
+				break
+			}
+			_, _ = h.Write(buf)
+			clear(buf)
+			pos = end
+		}
+	}
+	if len(tail) > 0 {
+		_, _ = h.Write(tail)
+	}
+	body.digest = h
+	body.digestLazy = false
+}
+
+// stagedChunkAt returns the source's staged chunk starting at offset if it has
+// a recorded SHA-256 digest available for R.1 #11 borrow verification.
+func (held *unifiedBody) stagedChunkAt(offset int64) *heldChunk {
+	if held == nil {
+		return nil
+	}
+	for _, chunk := range held.chunks {
+		if chunk.offset == offset && chunk.closed && chunk.staged != nil && chunk.hasDigest && chunk.length > 0 {
+			return chunk
+		}
+		if chunk.offset > offset {
+			break
+		}
+	}
+	return nil
+}
+
 // retainLocked is called with every observed piece of a body, after the
 // observation layer has accounted for it, under the session lock.
 func (session *Session) retainLocked(stage *stageCapture, body *bodyCapture, data []byte, observedAtNS int64) {
@@ -85,26 +177,117 @@ func (session *Session) retainLocked(stage *stageCapture, body *bodyCapture, dat
 	if position != held.retained {
 		return
 	}
-	if held.borrowing {
+	for len(data) > 0 && held.borrowing && !held.exhausted {
+		if held.stagedVerify != nil {
+			sv := held.stagedVerify
+			need := sv.srcChunk.length - sv.have
+			take := int(min(int64(len(data)), need))
+			piece := data[:take]
+			session.appendRetainedLocked(stage, body, piece, observedAtNS, true)
+			if held.exhausted {
+				// appendRetainedLocked already called exhaustRetentionLocked,
+				// which materialized body.digest up to held.retained. Hash any
+				// trailing observed bytes of data that were not retained.
+				if body.digestLazy {
+					materializeDigestLocked(body, sv.srcChunk.offset, nil)
+				}
+				written := held.retained - position
+				if written < 0 {
+					written = 0
+				}
+				if written < int64(len(data)) {
+					_, _ = body.digest.Write(data[written:])
+				}
+				return
+			}
+			_, _ = sv.hasher.Write(piece)
+			sv.have += int64(take)
+			position += int64(take)
+			data = data[take:]
+			if sv.have == sv.srcChunk.length {
+				if held.open != nil {
+					held.closeOpen(body)
+				}
+				verifiedChunk := held.chunks[len(held.chunks)-1]
+				if bytes.Equal(sv.hasher.Sum(nil), sv.srcChunk.digest[:]) {
+					// Chunk matches source's staged chunk byte-for-byte: drop
+					// the temporary buffer and keep borrowing with zero spill!
+					session.releaseHeldLocked(held, verifiedChunk)
+					held.stagedVerify = nil
+				} else {
+					// Diverged inside this chunk: keep verifiedChunk.data owned.
+					materializeDigestLocked(body, sv.srcChunk.offset, verifiedChunk.data)
+					if len(data) > 0 {
+						_, _ = body.digest.Write(data)
+					}
+					held.borrowing = false
+					held.borrowEnd = sv.srcChunk.offset
+					held.stagedVerify = nil
+					break
+				}
+			}
+			continue
+		}
+
+		// If aligned with a staged source chunk carrying a digest, verify by
+		// chunk SHA-256 instead of breaking borrowing (R.1 #11).
+		if held.open == nil {
+			if srcChunk := held.source.unified.stagedChunkAt(position); srcChunk != nil {
+				held.stagedVerify = &stagedChunkVerifier{srcChunk: srcChunk, hasher: sha256.New()}
+				continue
+			}
+		}
+
 		same := held.source.unified.matching(position, data)
-		session.appendRetainedLocked(stage, body, data[:same], observedAtNS, false)
-		if same == len(data) || held.exhausted {
-			return
+		if same > 0 {
+			session.appendRetainedLocked(stage, body, data[:same], observedAtNS, false)
+			position += int64(same)
+			data = data[same:]
+			if len(data) == 0 || held.exhausted {
+				return
+			}
+			// Re-check whether the next byte starts a staged source chunk.
+			if held.open == nil {
+				if srcChunk := held.source.unified.stagedChunkAt(position); srcChunk != nil {
+					held.stagedVerify = &stagedChunkVerifier{srcChunk: srcChunk, hasher: sha256.New()}
+					continue
+				}
+			}
 		}
 		// The first byte that cannot be compared with the source starts the
 		// bytes this stage owns; the prefix stays borrowed.
+		materializeDigestLocked(body, position, data)
 		held.borrowing = false
-		held.borrowEnd = position + int64(same)
-		data = data[same:]
+		held.borrowEnd = position
+		break
 	}
-	session.appendRetainedLocked(stage, body, data, observedAtNS, true)
+	if len(data) > 0 && !held.exhausted {
+		session.appendRetainedLocked(stage, body, data, observedAtNS, true)
+	}
 }
 
 // flushRetainedLocked ends the open chunk when it is full, or always with
 // force.
 func (session *Session) flushRetainedLocked(body *bodyCapture, force bool) {
 	held := body.unified
-	if held == nil || held.open == nil {
+	if held == nil {
+		return
+	}
+	if force && held.stagedVerify != nil {
+		// Body ended before completing the staged source chunk it was
+		// verifying, so the duplicate is shorter than the source. Keep the
+		// buffered tail bytes owned and materialize body.digest.
+		sv := held.stagedVerify
+		var tail []byte
+		if held.open != nil {
+			tail = held.open.data
+		}
+		materializeDigestLocked(body, sv.srcChunk.offset, tail)
+		held.borrowing = false
+		held.borrowEnd = sv.srcChunk.offset
+		held.stagedVerify = nil
+	}
+	if held.open == nil {
 		return
 	}
 	if held.open.length == bodyChunkSize || force && held.open.length > 0 {
@@ -321,6 +504,7 @@ func (session *Session) stageOneChunkLocked(stage *stageCapture, body *bodyCaptu
 			return "capture_budget_exhausted", false
 		}
 		sealed, failure := session.sealChunkLocked(stage, int64(index), chunk.offset, plaintext, chunk.at)
+		chunkDigest := sha256.Sum256(plaintext)
 		if int64(len(chunk.data)) != chunk.length {
 			// A copy that includes borrowed bytes.
 			clear(plaintext)
@@ -333,7 +517,12 @@ func (session *Session) stageOneChunkLocked(stage *stageCapture, body *bodyCaptu
 			return stagingFailureCode(err), false
 		}
 		chunk.staged = ref
+		chunk.digest = chunkDigest
+		chunk.hasDigest = true
 		session.stagedChunks = true
+		if session.beginDeferred {
+			session.triggerDeferredBeginLocked()
+		}
 		freed := len(chunk.data) > 0
 		if freed {
 			session.releaseHeldLocked(held, chunk)
@@ -363,6 +552,21 @@ func (session *Session) releaseHeldLocked(held *unifiedBody, chunk *heldChunk) {
 // staging_write_failed when the staging file could not be written.
 func (session *Session) exhaustRetentionLocked(stage *stageCapture, body *bodyCapture, errorCode string) {
 	held := body.unified
+	if held.stagedVerify != nil {
+		sv := held.stagedVerify
+		var tail []byte
+		if held.open != nil {
+			tail = held.open.data
+		}
+		materializeDigestLocked(body, sv.srcChunk.offset, tail)
+		held.borrowing = false
+		held.borrowEnd = sv.srcChunk.offset
+		held.stagedVerify = nil
+	} else if body.digestLazy {
+		materializeDigestLocked(body, held.retained, nil)
+		held.borrowing = false
+		held.borrowEnd = held.retained
+	}
 	held.exhausted = true
 	if held.open != nil {
 		if held.open.length > 0 {
