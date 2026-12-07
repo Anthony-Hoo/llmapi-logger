@@ -140,9 +140,6 @@ var allowlist = map[string]map[string]string{
 	"internal/web/frontend/src/components/agent-access/agent-access-view.tsx": {
 		"unix-home-dir": "input placeholder shows the expected shape of skills_dir",
 	},
-	"doc/features/25-agent-access-contract.md": {
-		"unix-home-dir": "documents skills_dir handling with a placeholder user name",
-	},
 	"internal/config/session_analysis.go": {
 		"ip-address": "names the CGNAT prefix that local model hosts may use, not a host",
 	},
