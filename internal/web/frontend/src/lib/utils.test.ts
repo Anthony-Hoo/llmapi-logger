@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import { cn } from "./utils";
+import utilsSource from "./utils.ts?raw";
+
+// The test runner blanks stylesheet imports (also with ?raw), so the token
+// file is read from disk (same approach as theme.test.tsx; no Node typings).
+declare const process: { getBuiltinModule(id: "node:fs"): { readFileSync(path: URL, encoding: "utf8"): string } };
+const indexCSS = process.getBuiltinModule("node:fs").readFileSync(new URL("../index.css", import.meta.url), "utf8");
 
 const tokens = (value: string) => value.split(" ");
 
@@ -46,4 +52,58 @@ describe("cn", () => {
     expect(cn("shadow-card", "shadow-overlay")).toBe("shadow-overlay");
     expect(cn("max-w-md", "max-w-page")).toBe("max-w-page");
   });
+
+  it("keeps a size token and a color token side by side", () => {
+    expect(tokens(cn("text-muted", "text-body"))).toEqual(["text-muted", "text-body"]);
+  });
+});
+
+// tailwind-merge only knows Tailwind's default scale names. A project token
+// from index.css (@theme) that is missing from the extendTailwindMerge theme
+// in utils.ts gets misclassified: `text-body` is taken for a text color, so
+// cn("text-muted", "text-body") silently drops one of the two classes.
+describe("tailwind-merge theme registration", () => {
+  const namespaces = ["text", "spacing", "shadow", "container"] as const;
+  // Tailwind's own scale names (text-xs, shadow-lg, max-w-2xl, ...) are known to
+  // tailwind-merge already and need no registration.
+  const tailwindDefault = /^(?:\d*x[sl]|sm|md|lg|base)$/;
+
+  function cssTokens(): Map<string, Set<string>> {
+    const found = new Map(namespaces.map((ns) => [ns, new Set<string>()]));
+    for (const match of indexCSS.matchAll(/^\s*--(text|spacing|shadow|container)-([a-z0-9-]+)\s*:/gm)) {
+      const [, ns, name] = match;
+      if (name.includes("--") || tailwindDefault.test(name)) {
+        continue; // --text-body--line-height is a modifier of text-body
+      }
+      found.get(ns as (typeof namespaces)[number])?.add(name);
+    }
+    return found;
+  }
+
+  function registeredTokens(): Map<string, Set<string>> {
+    const found = new Map(namespaces.map((ns) => [ns, new Set<string>()]));
+    for (const match of utilsSource.matchAll(/^\s*(text|spacing|shadow|container):\s*\[([^\]]*)\]/gm)) {
+      const [, ns, list] = match;
+      for (const item of list.matchAll(/"([^"]+)"/g)) {
+        found.get(ns as (typeof namespaces)[number])?.add(item[1]);
+      }
+    }
+    return found;
+  }
+
+  it("finds the tokens on both sides", () => {
+    expect(cssTokens().get("text")?.has("body")).toBe(true);
+    expect(registeredTokens().get("text")?.has("body")).toBe(true);
+  });
+
+  for (const ns of namespaces) {
+    it(`registers every --${ns}-* token from index.css`, () => {
+      const css = [...(cssTokens().get(ns) ?? [])].sort();
+      const registered = [...(registeredTokens().get(ns) ?? [])].sort();
+      expect(
+        registered,
+        `tailwind-merge registration rule: the ${ns} list in src/lib/utils.ts (extendTailwindMerge theme) must name exactly the --${ns}-* tokens defined in src/index.css; add or remove the token there too, otherwise cn() treats it as the wrong class group and drops classes.`,
+      ).toEqual(css);
+    });
+  }
 });
