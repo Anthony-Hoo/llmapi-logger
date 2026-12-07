@@ -538,11 +538,10 @@ SELECT * FROM UNNEST($1::text[], $2::text[], $3::bytea[], $4::bytea[], $5::bytea
 			evAuditIDs, evTypes, evPrevMACs, evDigests, evMACs, evCreated)
 	}
 
-	if auditMetas != nil {
-		for i, item := range items {
-			*auditMetas = append(*auditMetas, extractV3AuditMeta(resolvedRecords[i], item.Finish, *item.CaptureBlock, nil))
-		}
-	}
+	// Do not cache AnalysisAuditMeta here: CommitAudit writes an unparsed audit
+	// (ConversationID=nil) whose SaveParsedAudit may later attach a turn &
+	// ConversationID. Finalized audits cache meta in queueBulkCommitAndFinalizeV3Pgx.
+	_ = auditMetas
 	return 0, nil
 }
 
@@ -1784,15 +1783,23 @@ func chooseTurnParentPgx(ctx context.Context, tx pgx.Tx, overlay *turnParentOver
 			candidates, hit = overlay.ConvKeyCandidates(turn.Protocol, ckHash, turn.CreatedAtNS)
 		}
 		if !hit {
-			var err error
-			candidates, err = loadConvKeyCandidatesPgx(ctx, tx, turn.Protocol, turn.ConversationKeyHash, turn.CreatedAtNS)
-			if err != nil {
-				return nil, err
+			if overlay != nil && !overlay.IsConvKeyWarmed(convKey{turn.Protocol, ckHash}) {
+				newest, err := loadLatestConvKeyCandidatesPgx(ctx, tx, turn.Protocol, turn.ConversationKeyHash)
+				if err != nil {
+					return nil, err
+				}
+				overlay.RecordWarmConvKey(convKey{turn.Protocol, ckHash}, newest)
+				candidates, hit = overlay.ConvKeyCandidates(turn.Protocol, ckHash, turn.CreatedAtNS)
 			}
-			if overlay != nil {
-				// Only mark warmed if we queried the newest tail (no newer DB rows skipped).
-				overlay.RecordWarmConvKey(convKey{turn.Protocol, ckHash}, candidates)
-				candidates, _ = overlay.ConvKeyCandidates(turn.Protocol, ckHash, turn.CreatedAtNS)
+			if !hit {
+				var err error
+				candidates, err = loadConvKeyCandidatesPgx(ctx, tx, turn.Protocol, turn.ConversationKeyHash, turn.CreatedAtNS)
+				if err != nil {
+					return nil, err
+				}
+				if overlay != nil {
+					candidates = overlay.MergeConvKeyCandidates(convKey{turn.Protocol, ckHash}, candidates, turn.CreatedAtNS)
+				}
 			}
 		}
 		if turn.ServerManagedContext {
@@ -1810,14 +1817,23 @@ func chooseTurnParentPgx(ctx context.Context, tx pgx.Tx, overlay *turnParentOver
 		candidates, hit = overlay.ProtocolCandidates(turn.Protocol, turn.CreatedAtNS)
 	}
 	if !hit {
-		var err error
-		candidates, err = loadProtocolCandidatesPgx(ctx, tx, turn.Protocol, turn.CreatedAtNS)
-		if err != nil {
-			return nil, err
+		if overlay != nil && !overlay.IsProtocolWarmed(turn.Protocol) {
+			newest, err := loadLatestProtocolCandidatesPgx(ctx, tx, turn.Protocol)
+			if err != nil {
+				return nil, err
+			}
+			overlay.RecordWarmProtocol(turn.Protocol, newest)
+			candidates, hit = overlay.ProtocolCandidates(turn.Protocol, turn.CreatedAtNS)
 		}
-		if overlay != nil {
-			overlay.RecordWarmProtocol(turn.Protocol, candidates)
-			candidates, _ = overlay.ProtocolCandidates(turn.Protocol, turn.CreatedAtNS)
+		if !hit {
+			var err error
+			candidates, err = loadProtocolCandidatesPgx(ctx, tx, turn.Protocol, turn.CreatedAtNS)
+			if err != nil {
+				return nil, err
+			}
+			if overlay != nil {
+				candidates = overlay.MergeProtocolCandidates(turn.Protocol, candidates, turn.CreatedAtNS)
+			}
 		}
 	}
 	return bestCachedParent(ctx, tx, overlay, turn, candidates, linkInferred)
@@ -1978,6 +1994,16 @@ ORDER BY t.created_at_ns DESC, t.turn_id DESC LIMIT 1`, protocol, responseID).Sc
 	return hydrateTurnEntryPgx(ctx, tx, turnID, convID, protocol, keyHash, responseID, createdAt)
 }
 
+func loadLatestConvKeyCandidatesPgx(ctx context.Context, tx pgx.Tx, protocol string, keyHash []byte) ([]*turnParentEntry, error) {
+	return loadCandidateListPgx(ctx, tx, `
+SELECT t.turn_id, t.conversation_id, t.created_at_ns, c.key_hash, COALESCE(t.response_id, '')
+FROM turns AS t
+JOIN conversations AS c ON c.conversation_id = t.conversation_id
+WHERE c.protocol = $1 AND c.key_hash = $2
+ORDER BY t.created_at_ns DESC, t.turn_id DESC
+LIMIT $3`, protocol, protocol, keyHash, parentCandidateLimit)
+}
+
 func loadConvKeyCandidatesPgx(ctx context.Context, tx pgx.Tx, protocol string, keyHash []byte, beforeNS int64) ([]*turnParentEntry, error) {
 	return loadCandidateListPgx(ctx, tx, `
 SELECT t.turn_id, t.conversation_id, t.created_at_ns, c.key_hash, COALESCE(t.response_id, '')
@@ -1986,6 +2012,16 @@ JOIN conversations AS c ON c.conversation_id = t.conversation_id
 WHERE c.protocol = $1 AND c.key_hash = $2 AND t.created_at_ns < $3
 ORDER BY t.created_at_ns DESC, t.turn_id DESC
 LIMIT $4`, protocol, protocol, keyHash, beforeNS, parentCandidateLimit)
+}
+
+func loadLatestProtocolCandidatesPgx(ctx context.Context, tx pgx.Tx, protocol string) ([]*turnParentEntry, error) {
+	return loadCandidateListPgx(ctx, tx, `
+SELECT t.turn_id, t.conversation_id, t.created_at_ns, c.key_hash, COALESCE(t.response_id, '')
+FROM turns AS t
+JOIN conversations AS c ON c.conversation_id = t.conversation_id
+WHERE c.protocol = $1
+ORDER BY t.created_at_ns DESC, t.turn_id DESC
+LIMIT $2`, protocol, protocol, parentCandidateLimit)
 }
 
 func loadProtocolCandidatesPgx(ctx context.Context, tx pgx.Tx, protocol string, beforeNS int64) ([]*turnParentEntry, error) {

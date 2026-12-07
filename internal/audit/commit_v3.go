@@ -270,6 +270,13 @@ func (session *Session) finishV3() error {
 							parseStatus = finalParseStatus
 						}
 						if inlineRes.PostCommit != nil {
+							// Release this session's capture buffers from the
+							// global memory budget BEFORE PostCommit reserves
+							// memory for the queued async analysis payload so
+							// the same exchange is never double-charged.
+							session.mu.Lock()
+							session.releaseRetainedLocked()
+							session.mu.Unlock()
 							var firstEventAt, lastEventAt *int64
 							if respSnap := snaps[storage.StageResponseReceived]; respSnap != nil && respSnap.timelineSnap != nil {
 								firstEventAt = optionalInt64(respSnap.timelineSnap.firstEventAtNS)

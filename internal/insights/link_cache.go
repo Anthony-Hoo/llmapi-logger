@@ -31,12 +31,20 @@ type CachedStep struct {
 //   - latest agent root fingerprints (LatestAgentRootFPR)
 //   - recently persisted detail object hashes (ExistingAnalysisDetailObjects)
 type LinkCache interface {
-	GetSessionSteps(apiKeyFPR []byte, sessionID string) ([]CachedStep, bool)
+	GetSessionSteps(apiKeyFPR []byte, sessionID string) (steps []CachedStep, hasOlderInDB bool, warmed bool)
+	WarmSessionSteps(apiKeyFPR []byte, sessionID string, steps []CachedStep, hasOlderInDB bool)
 	RecordSessionStep(apiKeyFPR []byte, sessionID string, step CachedStep)
 	GetAgentRootFPR(apiKeyFPR, nodeFPR []byte) ([]byte, bool)
 	RecordAgentRootFPR(apiKeyFPR, nodeFPR, rootFPR []byte)
 	HasDetailObject(hash []byte) bool
 	RecordDetailObjects(hashes [][]byte)
+	InvalidateAll()
+}
+
+type cachedSession struct {
+	steps        []CachedStep
+	warmed       bool
+	hasOlderInDB bool
 }
 
 // MemoryLinkCache is a concurrency-safe, bounded, zero-plaintext LinkCache
@@ -47,7 +55,7 @@ type MemoryLinkCache struct {
 	maxAgents   int
 	maxObjects  int
 
-	sessions     map[string][]CachedStep
+	sessions     map[string]cachedSession
 	sessionOrder []string
 
 	agentRoots map[string][]byte
@@ -73,7 +81,7 @@ func NewMemoryLinkCache(maxSessions, maxAgents, maxObjects int) *MemoryLinkCache
 		maxSessions: maxSessions,
 		maxAgents:   maxAgents,
 		maxObjects:  maxObjects,
-		sessions:    make(map[string][]CachedStep, min(maxSessions, 256)),
+		sessions:    make(map[string]cachedSession, min(maxSessions, 256)),
 		agentRoots:  make(map[string][]byte, min(maxAgents, 256)),
 		objects:     make(map[string]struct{}, min(maxObjects, 1024)),
 	}
@@ -95,21 +103,53 @@ func agentCacheKey(apiKeyFPR, nodeFPR []byte) string {
 	return string(key)
 }
 
-func (c *MemoryLinkCache) GetSessionSteps(apiKeyFPR []byte, sessionID string) ([]CachedStep, bool) {
+func (c *MemoryLinkCache) GetSessionSteps(apiKeyFPR []byte, sessionID string) ([]CachedStep, bool, bool) {
 	if c == nil || len(apiKeyFPR) == 0 || sessionID == "" {
-		return nil, false
+		return nil, false, false
 	}
 	k := sessionCacheKey(apiKeyFPR, sessionID)
 	c.mu.RLock()
-	steps, ok := c.sessions[k]
-	if !ok || len(steps) == 0 {
+	entry, ok := c.sessions[k]
+	if !ok || !entry.warmed {
 		c.mu.RUnlock()
-		return nil, false
+		return nil, false, false
 	}
-	out := make([]CachedStep, len(steps))
-	copy(out, steps)
+	out := make([]CachedStep, len(entry.steps))
+	copy(out, entry.steps)
+	hasOlder := entry.hasOlderInDB
 	c.mu.RUnlock()
-	return out, true
+	return out, hasOlder, true
+}
+
+func (c *MemoryLinkCache) WarmSessionSteps(apiKeyFPR []byte, sessionID string, steps []CachedStep, hasOlderInDB bool) {
+	if c == nil || len(apiKeyFPR) == 0 || sessionID == "" {
+		return
+	}
+	cloned := make([]CachedStep, 0, len(steps))
+	for _, s := range steps {
+		if s.Candidate.AuditID != "" {
+			cloned = append(cloned, cloneCachedStep(s))
+		}
+	}
+	k := sessionCacheKey(apiKeyFPR, sessionID)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, exists := c.sessions[k]
+	if !exists {
+		if len(c.sessions) >= c.maxSessions && len(c.sessionOrder) > 0 {
+			evict := c.sessionOrder[0]
+			c.sessionOrder = c.sessionOrder[1:]
+			delete(c.sessions, evict)
+		}
+		c.sessionOrder = append(c.sessionOrder, k)
+	}
+	merged, truncated := mergeCachedSteps(entry.steps, cloned)
+	entry.steps = merged
+	entry.warmed = true
+	entry.hasOlderInDB = entry.hasOlderInDB || hasOlderInDB || truncated
+	c.sessions[k] = entry
 }
 
 func (c *MemoryLinkCache) RecordSessionStep(apiKeyFPR []byte, sessionID string, step CachedStep) {
@@ -122,7 +162,7 @@ func (c *MemoryLinkCache) RecordSessionStep(apiKeyFPR []byte, sessionID string, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	steps, exists := c.sessions[k]
+	entry, exists := c.sessions[k]
 	if !exists {
 		if len(c.sessions) >= c.maxSessions && len(c.sessionOrder) > 0 {
 			evict := c.sessionOrder[0]
@@ -131,25 +171,66 @@ func (c *MemoryLinkCache) RecordSessionStep(apiKeyFPR []byte, sessionID string, 
 		}
 		c.sessionOrder = append(c.sessionOrder, k)
 	}
-	// Deduplicate by AuditID and keep newest-first ordering by (StartedAtNS, AuditID).
-	filtered := make([]CachedStep, 0, min(len(steps)+1, inferredPrevCandidates))
-	inserted := false
-	for _, s := range steps {
-		if s.Candidate.AuditID == cloned.Candidate.AuditID {
+	merged, truncated := mergeCachedSteps(entry.steps, []CachedStep{cloned})
+	entry.steps = merged
+	entry.hasOlderInDB = entry.hasOlderInDB || truncated
+	c.sessions[k] = entry
+}
+
+// mergeCachedSteps combines existing and incoming steps in newest-first order,
+// deduplicating by AuditID (preferring a step with a populated PrevDetailChain
+// if one side lacks it), and caps the slice at inferredPrevCandidates. It
+// reports whether any older step was dropped due to the cap.
+func mergeCachedSteps(existing, incoming []CachedStep) ([]CachedStep, bool) {
+	byID := make(map[string]CachedStep, len(existing)+len(incoming))
+	for _, s := range existing {
+		if s.Candidate.AuditID != "" {
+			byID[s.Candidate.AuditID] = s
+		}
+	}
+	for _, s := range incoming {
+		if s.Candidate.AuditID == "" {
 			continue
 		}
-		if !inserted && stepNewerThan(cloned.Candidate, s.Candidate) {
-			filtered = append(filtered, cloned)
-			inserted = true
+		if prev, ok := byID[s.Candidate.AuditID]; ok && len(s.Chain.Root) == 0 && len(prev.Chain.Root) > 0 {
+			s.Chain = prev.Chain
 		}
-		if len(filtered) < inferredPrevCandidates {
-			filtered = append(filtered, s)
+		byID[s.Candidate.AuditID] = s
+	}
+	all := make([]CachedStep, 0, len(byID))
+	for _, s := range byID {
+		all = append(all, s)
+	}
+	slices.SortFunc(all, func(a, b CachedStep) int {
+		if stepNewerThan(a.Candidate, b.Candidate) {
+			return -1
 		}
+		if stepNewerThan(b.Candidate, a.Candidate) {
+			return 1
+		}
+		return 0
+	})
+	if len(all) > inferredPrevCandidates {
+		return all[:inferredPrevCandidates], true
 	}
-	if !inserted && len(filtered) < inferredPrevCandidates {
-		filtered = append(filtered, cloned)
+	return all, false
+}
+
+// InvalidateAll drops all cached session steps, agent roots, and detail object
+// hashes. Call this whenever retention or cold-archive deletion may have pruned
+// audit_analysis or analysis_detail_objects rows.
+func (c *MemoryLinkCache) InvalidateAll() {
+	if c == nil {
+		return
 	}
-	c.sessions[k] = filtered
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.sessions)
+	c.sessionOrder = nil
+	clear(c.agentRoots)
+	c.agentOrder = nil
+	clear(c.objects)
+	c.objectOrder = nil
 }
 
 func (c *MemoryLinkCache) GetAgentRootFPR(apiKeyFPR, nodeFPR []byte) ([]byte, bool) {

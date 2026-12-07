@@ -314,10 +314,11 @@ func TestZeroReparseAnalyzeMatchesRaw(t *testing.T) {
 }
 
 type countingRunnerStore struct {
-	metas    map[string]storage.AnalysisAuditMeta
-	rows     map[string]storage.AnalysisRow
-	objects  map[string]storage.AnalysisDetailObject
-	failSave bool
+	metas           map[string]storage.AnalysisAuditMeta
+	rows            map[string]storage.AnalysisRow
+	objects         map[string]storage.AnalysisDetailObject
+	failSave        bool
+	enforceDetailFK bool
 
 	metaLoads      int
 	hasEarlierHits int
@@ -325,6 +326,8 @@ type countingRunnerStore struct {
 	chainLoads     int
 	existingChecks int
 	agentRootLoads int
+	saveCalls      int
+	saveFKFailures int
 }
 
 func newCountingRunnerStore() *countingRunnerStore {
@@ -345,8 +348,27 @@ func (s *countingRunnerStore) LoadAnalysisAuditMeta(_ context.Context, auditID s
 }
 
 func (s *countingRunnerStore) SaveAnalysis(_ context.Context, row storage.AnalysisRow) error {
+	s.saveCalls++
 	if s.failSave {
 		return errors.New("simulated save failure")
+	}
+	if s.enforceDetailFK {
+		pending := make(map[string]bool, len(row.DetailObjects))
+		for _, obj := range row.DetailObjects {
+			if len(obj.ParentHash) > 0 {
+				if _, exists := s.objects[string(obj.ParentHash)]; !exists && !pending[string(obj.ParentHash)] {
+					s.saveFKFailures++
+					return errors.New("pq: insert or update on table \"analysis_detail_objects\" violates foreign key constraint \"analysis_detail_objects_parent_hash_fkey\"")
+				}
+			}
+			pending[string(obj.Hash)] = true
+		}
+		if len(row.DetailRoot) > 0 {
+			if _, exists := s.objects[string(row.DetailRoot)]; !exists && !pending[string(row.DetailRoot)] {
+				s.saveFKFailures++
+				return errors.New("pq: insert or update on table \"audit_analysis\" violates foreign key constraint \"audit_analysis_detail_root_fkey\"")
+			}
+		}
 	}
 	for _, obj := range row.DetailObjects {
 		s.objects[string(obj.Hash)] = obj
@@ -588,6 +610,277 @@ func TestMemoryLinkCacheEliminatesDBReadsAndMatchesUncached(t *testing.T) {
 	}
 	if gotPrev := cachedStore.rows["aud_006"].PrevAuditID; gotPrev == nil || *gotPrev != "aud_005" {
 		t.Fatalf("expected prev=aud_005 after failed save, got %v", gotPrev)
+	}
+}
+
+func TestMemoryLinkCacheInvalidatesAndRecoversAfterDetailPrune(t *testing.T) {
+	key := bytes.Repeat([]byte{11}, 32)
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := security.NewAnalysisFingerprinter(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := newCountingRunnerStore()
+	store.enforceDetailFK = true
+	runner, err := NewRunner(store, cipher, nil, fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewMemoryLinkCache(64, 64, 512)
+	runner.SetLinkCache(cache)
+
+	apiKey := bytes.Repeat([]byte{0xCD}, 32)
+	tools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "read_file",
+				"description": "Read a file from workspace",
+				"parameters":  map[string]any{"type": "object"},
+			},
+		},
+	}
+	msgs := []any{}
+	runTurn := func(turn int, userText string) {
+		t.Helper()
+		msgs = append(msgs, map[string]any{"role": "user", "content": userText})
+		reqObj := map[string]any{
+			"model":    "gpt-5.2",
+			"metadata": map[string]any{"session_id": "sess_prune_test"},
+			"tools":    tools,
+			"messages": msgs,
+		}
+		auditID := fmt.Sprintf("aud_prune_%02d", turn)
+		meta := storage.AnalysisAuditMeta{
+			AuditID:     auditID,
+			StartedAtNS: int64(turn) * 1_000_000_000,
+			APIKeyFPR:   apiKey,
+		}
+		store.metas[auditID] = meta
+		if err := runner.AnalyzeAuditWithMeta(context.Background(), meta, Input{
+			AuditID:             auditID,
+			Protocol:            "openai",
+			Endpoint:            "chat_completions",
+			RequestRoot:         reqObj,
+			RequestModel:        "gpt-5.2",
+			StopReason:          "stop",
+			SkipResponseReparse: true,
+		}); err != nil {
+			t.Fatalf("turn %d failed: %v", turn, err)
+		}
+	}
+
+	// Turns 1 & 2 populate cached tools node, detail_root, and PrevDetailChain.
+	runTurn(1, "turn 1 initial prompt")
+	runTurn(2, "turn 2 continuation")
+
+	// Subtest A: Retention/archive deletes all analysis_detail_objects and
+	// invokes cache.InvalidateAll() (primary invalidation hook).
+	clear(store.objects)
+	clear(store.rows)
+	cache.InvalidateAll()
+	fkBeforeA := store.saveFKFailures
+	runTurn(3, "turn 3 after explicit prune invalidation")
+	if store.saveFKFailures != fkBeforeA {
+		t.Fatalf("expected 0 FK failures after explicit InvalidateAll, got %d", store.saveFKFailures-fkBeforeA)
+	}
+	if _, err := (CipherDetailCodec{Cipher: cipher, Store: store, Fingerprinter: fp}).OpenDetailContext(
+		context.Background(), "aud_prune_03", AnalysisVersion, store.rows["aud_prune_03"].DetailEnc,
+	); err != nil {
+		t.Fatalf("turn 3 detail unreadable after prune+invalidate: %v", err)
+	}
+
+	// Subtest B: Defense-in-depth — detail objects are pruned WITHOUT calling
+	// InvalidateAll(); Runner detects the FK error, invalidates cache, and
+	// retries once cleanly against DB.
+	clear(store.objects)
+	clear(store.rows)
+	fkBeforeB := store.saveFKFailures
+	runTurn(4, "turn 4 after unnotified prune")
+	if store.saveFKFailures != fkBeforeB+1 {
+		t.Fatalf("expected exactly 1 FK retry before self-healing, got %d", store.saveFKFailures-fkBeforeB)
+	}
+	if _, err := (CipherDetailCodec{Cipher: cipher, Store: store, Fingerprinter: fp}).OpenDetailContext(
+		context.Background(), "aud_prune_04", AnalysisVersion, store.rows["aud_prune_04"].DetailEnc,
+	); err != nil {
+		t.Fatalf("turn 4 detail unreadable after self-heal retry: %v", err)
+	}
+}
+
+func TestMemoryLinkCacheWarmsMultiBranchSessionAfterRestart(t *testing.T) {
+	key := bytes.Repeat([]byte{13}, 32)
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := security.NewAnalysisFingerprinter(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both stores start with the exact same pre-restart multi-branch history.
+	oracleStore := newCountingRunnerStore()
+	cachedStore := newCountingRunnerStore()
+	oracleRunner, err := NewRunner(oracleStore, cipher, nil, fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preRestartRunner, err := NewRunner(cachedStore, cipher, nil, fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	apiKey := bytes.Repeat([]byte{0xEF}, 32)
+	runOn := func(r *Runner, st *countingRunnerStore, auditID string, tsSec int64, msgs []any) {
+		t.Helper()
+		reqObj := map[string]any{
+			"model":    "gpt-5.2",
+			"metadata": map[string]any{"session_id": "sess_multibranch"},
+			"messages": msgs,
+		}
+		meta := storage.AnalysisAuditMeta{
+			AuditID:     auditID,
+			StartedAtNS: tsSec * 1_000_000_000,
+			APIKeyFPR:   apiKey,
+		}
+		st.metas[auditID] = meta
+		if err := r.AnalyzeAuditWithMeta(context.Background(), meta, Input{
+			AuditID:             auditID,
+			Protocol:            "openai",
+			Endpoint:            "chat_completions",
+			RequestRoot:         reqObj,
+			RequestModel:        "gpt-5.2",
+			StopReason:          "stop",
+			SkipResponseReparse: true,
+		}); err != nil {
+			t.Fatalf("%s failed: %v", auditID, err)
+		}
+	}
+
+	branchA1 := []any{
+		map[string]any{"role": "system", "content": "shared system prompt"},
+		map[string]any{"role": "user", "content": "branch A initial question " + strings.Repeat("a", 200)},
+		map[string]any{"role": "assistant", "content": "branch A initial reply " + strings.Repeat("A", 200)},
+	}
+	branchB1 := []any{
+		map[string]any{"role": "system", "content": "shared system prompt"},
+		map[string]any{"role": "user", "content": "branch B completely different topic " + strings.Repeat("b", 200)},
+		map[string]any{"role": "assistant", "content": "branch B completely different reply " + strings.Repeat("B", 200)},
+	}
+
+	// Pre-restart: persist Branch A (t=1) and Branch B (t=2).
+	runOn(oracleRunner, oracleStore, "aud_A1", 1, branchA1)
+	runOn(preRestartRunner, cachedStore, "aud_A1", 1, branchA1)
+	runOn(oracleRunner, oracleStore, "aud_B1", 2, branchB1)
+	runOn(preRestartRunner, cachedStore, "aud_B1", 2, branchB1)
+
+	// Simulate process restart: new Runner with a brand-new empty MemoryLinkCache.
+	postRestartRunner, err := NewRunner(cachedStore, cipher, nil, fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postRestartRunner.SetLinkCache(NewMemoryLinkCache(128, 128, 1024))
+	cachedStore.hasEarlierHits = 0
+	cachedStore.prevListHits = 0
+	cachedStore.chainLoads = 0
+
+	// Post-restart turn 1: continues Branch A (t=3) -> warms both aud_B1 & aud_A1 from DB.
+	branchA2 := append(append([]any(nil), branchA1...),
+		map[string]any{"role": "user", "content": "branch A follow-up question"},
+	)
+	runOn(oracleRunner, oracleStore, "aud_A2", 3, branchA2)
+	runOn(postRestartRunner, cachedStore, "aud_A2", 3, branchA2)
+
+	if cachedStore.prevListHits != 1 {
+		t.Fatalf("expected 1 ListAnalysisPrevCandidates warm query on first post-restart turn, got %d", cachedStore.prevListHits)
+	}
+	prevListAfterWarm := cachedStore.prevListHits
+	hasEarlierAfterWarm := cachedStore.hasEarlierHits
+	chainLoadsAfterWarm := cachedStore.chainLoads
+
+	// Post-restart turn 2: continues Branch B (t=4) -> MUST hit warmed cache
+	// with 0 DB queries and link to aud_B1 (NOT aud_A2), with 0 removed items
+	// and 0 false compaction events!
+	branchB2 := append(append([]any(nil), branchB1...),
+		map[string]any{"role": "user", "content": "branch B follow-up question"},
+	)
+	runOn(oracleRunner, oracleStore, "aud_B2", 4, branchB2)
+	runOn(postRestartRunner, cachedStore, "aud_B2", 4, branchB2)
+
+	// Post-restart turn 3: continues Branch B again (t=5) -> links to aud_B2.
+	branchB3 := append(append([]any(nil), branchB2...),
+		map[string]any{"role": "assistant", "content": "branch B second reply"},
+		map[string]any{"role": "user", "content": "branch B third question"},
+	)
+	runOn(oracleRunner, oracleStore, "aud_B3", 5, branchB3)
+	runOn(postRestartRunner, cachedStore, "aud_B3", 5, branchB3)
+
+	if cachedStore.prevListHits != prevListAfterWarm ||
+		cachedStore.hasEarlierHits != hasEarlierAfterWarm ||
+		cachedStore.chainLoads != chainLoadsAfterWarm {
+		t.Fatalf("expected 0 DB reads after session warm, got delta hasEarlier=%d prevList=%d chainLoads=%d",
+			cachedStore.hasEarlierHits-hasEarlierAfterWarm,
+			cachedStore.prevListHits-prevListAfterWarm,
+			cachedStore.chainLoads-chainLoadsAfterWarm)
+	}
+
+	for _, id := range []string{"aud_A2", "aud_B2", "aud_B3"} {
+		want := oracleStore.rows[id]
+		got := cachedStore.rows[id]
+		if !reflect.DeepEqual(got.PrevAuditID, want.PrevAuditID) ||
+			got.EventFlags != want.EventFlags ||
+			!reflect.DeepEqual(got.AppendedItems, want.AppendedItems) ||
+			!reflect.DeepEqual(got.RemovedItems, want.RemovedItems) {
+			t.Fatalf("%s mismatch:\ngot:  prev=%v flags=%d app=%v rem=%v\nwant: prev=%v flags=%d app=%v rem=%v",
+				id, got.PrevAuditID, got.EventFlags, got.AppendedItems, got.RemovedItems,
+				want.PrevAuditID, want.EventFlags, want.AppendedItems, want.RemovedItems)
+		}
+	}
+	if b2 := cachedStore.rows["aud_B2"]; b2.PrevAuditID == nil || *b2.PrevAuditID != "aud_B1" {
+		t.Fatalf("aud_B2 linked to %v, want aud_B1", b2.PrevAuditID)
+	}
+	if b2 := cachedStore.rows["aud_B2"]; b2.RemovedItems == nil || *b2.RemovedItems != 0 || b2.EventFlags != 0 {
+		t.Fatalf("aud_B2 got false removal/events: removed=%v flags=%d", b2.RemovedItems, b2.EventFlags)
+	}
+	if b3 := cachedStore.rows["aud_B3"]; b3.PrevAuditID == nil || *b3.PrevAuditID != "aud_B2" {
+		t.Fatalf("aud_B3 linked to %v, want aud_B2", b3.PrevAuditID)
+	}
+}
+
+func TestMemoryLinkCacheConcurrentInvalidateAndWarm(t *testing.T) {
+	cache := NewMemoryLinkCache(8, 8, 16)
+	apiKey := bytes.Repeat([]byte{0x42}, 32)
+	done := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		go func(id int) {
+			for i := 0; i < 200; i++ {
+				sess := fmt.Sprintf("sess_%d", (id+i)%12)
+				step := CachedStep{
+					Candidate: storage.AnalysisLinkCandidate{
+						AuditID:     fmt.Sprintf("aud_%d_%d", id, i),
+						StartedAtNS: int64(i + 1),
+					},
+					ItemFPRs: []string{fmt.Sprintf("%064x", i+1)},
+				}
+				cache.WarmSessionSteps(apiKey, sess, []CachedStep{step}, false)
+				cache.RecordSessionStep(apiKey, sess, step)
+				_, _, _ = cache.GetSessionSteps(apiKey, sess)
+				h := bytes.Repeat([]byte{byte(i)}, 32)
+				cache.RecordDetailObjects([][]byte{h})
+				_ = cache.HasDetailObject(h)
+				if i%17 == 0 {
+					cache.InvalidateAll()
+				}
+			}
+			done <- struct{}{}
+		}(g)
+	}
+	for g := 0; g < 4; g++ {
+		<-done
 	}
 }
 

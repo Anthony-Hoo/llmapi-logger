@@ -1181,4 +1181,105 @@ FOR EACH ROW EXECUTE FUNCTION fail_on_v3_commit_fn();`); err != nil {
 	}
 }
 
+// TestV3CacheEvictionFallsBackToPostgresAndPruneCallback verifies:
+//  1. Evicting a persisted turn from turnParentCache clears knownEmptyDB so a
+//     later request referencing the evicted previous_response_id queries PG
+//     and links cleanly to the original parent and conversation (PR #69 Codex #1).
+//  2. Evicting an object from objectMetaCache flips objectsMayExistInDB=true so
+//     LookupAuditObjects and subsequent CommitAndFinalizeAudit still find and
+//     reuse the evicted object from PG.
+//  3. SetOnAnalysisPruned fires strictly post-commit when DeleteExpired deletes
+//     audits (and does not fire when 0 audits are deleted).
+func TestV3CacheEvictionFallsBackToPostgresAndPruneCallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x4d}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shrink both caches deterministically so eviction triggers after 2 turns / 4 objects.
+	store.caches.turns = newTurnParentCache(2)
+	store.caches.turns.SetKnownEmptyDB(true)
+	store.caches.objects = newObjectMetaCache(4, 4)
+
+	msg1 := map[string]any{"role": "user", "content": "evictable root message alpha"}
+	msg2 := map[string]any{"role": "user", "content": "unrelated turn two beta"}
+	msg3 := map[string]any{"role": "user", "content": "unrelated turn three gamma"}
+
+	t1 := prepareV3Turn(t, store, cipher, "evict-t1", "", "resp-evict-1", 1000, []map[string]any{msg1}, "reply 1")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "evict-t1", 900, 1000, &t1, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit t1: %v", err)
+	}
+	t2 := prepareV3Turn(t, store, cipher, "evict-t2", "", "resp-evict-2", 2000, []map[string]any{msg2}, "reply 2")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "evict-t2", 1900, 2000, &t2, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit t2: %v", err)
+	}
+	t3 := prepareV3Turn(t, store, cipher, "evict-t3", "", "resp-evict-3", 3000, []map[string]any{msg3}, "reply 3")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "evict-t3", 2900, 3000, &t3, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit t3: %v", err)
+	}
+
+	// 1. Turn 1 must have been evicted from turnParentCache, clearing knownEmptyDB!
+	if store.caches.turns.KnownEmptyDB() {
+		t.Fatal("turnParentCache.KnownEmptyDB() remained true after eviction")
+	}
+	// Turn 4 references evicted resp-evict-1 AND reuses evicted msg1 object!
+	if !store.objectsMayExistInDB.Load() {
+		t.Fatal("objectsMayExistInDB remained false after objectMetaCache eviction")
+	}
+	evictedMsgHash := t1.RequestRefs[0].ObjectHash
+	if _, ok := store.caches.objects.GetContent([32]byte(evictedMsgHash)); ok {
+		t.Fatal("expected msg1 object to be evicted from small objectMetaCache")
+	}
+	foundC, _, err := store.LookupAuditObjects(ctx, [][]byte{evictedMsgHash}, nil)
+	if err != nil || len(foundC) != 1 {
+		t.Fatalf("LookupAuditObjects missed evicted object: len=%d err=%v", len(foundC), err)
+	}
+
+	t4 := prepareV3Turn(t, store, cipher, "evict-t4", "resp-evict-1", "resp-evict-4", 4000,
+		[]map[string]any{msg1, {"role": "assistant", "content": "reply 1"}, {"role": "user", "content": "follow up after eviction"}}, "reply 4")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "evict-t4", 3900, 4000, &t4, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit t4 referencing evicted parent: %v", err)
+	}
+	d1, err := store.QueryAuditDetail(ctx, "evict-t1", nil)
+	if err != nil || d1.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail evict-t1: %v", err)
+	}
+	d4, err := store.QueryAuditDetail(ctx, "evict-t4", nil)
+	if err != nil || d4.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail evict-t4: %v", err)
+	}
+	if d4.TurnGraph.ParentTurnID == nil || *d4.TurnGraph.ParentTurnID != "evict-t1" ||
+		d4.TurnGraph.LinkReason != "previous_response_id" ||
+		d4.TurnGraph.ConversationID != d1.TurnGraph.ConversationID {
+		t.Fatalf("evicted parent link lost: parent=%v reason=%s conv=%s (want evict-t1 / previous_response_id / %s)",
+			d4.TurnGraph.ParentTurnID, d4.TurnGraph.LinkReason, d4.TurnGraph.ConversationID, d1.TurnGraph.ConversationID)
+	}
+
+	// 2. Verify SetOnAnalysisPruned fires on DeleteExpired when audits are deleted (and not on 0 deletes).
+	var prunedCalls int
+	store.SetOnAnalysisPruned(func() { prunedCalls++ })
+	if res, err := store.DeleteExpired(ctx, 100, 10, 10); err != nil || res.DeletedAudits != 0 {
+		t.Fatalf("DeleteExpired(100) = %+v, %v", res, err)
+	}
+	if prunedCalls != 0 {
+		t.Fatalf("SetOnAnalysisPruned fired %d times on 0 deleted audits", prunedCalls)
+	}
+	if res, err := store.DeleteExpired(ctx, 2500, 10, 10); err != nil || res.DeletedAudits != 2 {
+		t.Fatalf("DeleteExpired(2500) = %+v, %v", res, err)
+	}
+	if prunedCalls != 1 {
+		t.Fatalf("SetOnAnalysisPruned fired %d times, want 1", prunedCalls)
+	}
+	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
+		t.Fatalf("VerifyIntegrityPayloads after eviction + prune: %v", err)
+	}
+}
+
 var _ = archive.Digest

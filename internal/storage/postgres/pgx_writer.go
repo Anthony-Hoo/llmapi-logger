@@ -618,6 +618,9 @@ func (store *Store) commitBatchNativePgx(batch []writeRequest) ([]error, bool, e
 			store.caches.insights.PutSession(s.apiKeyFPR, s.sessionID, s.meta)
 		}
 	}
+	if len(evictDetailNodes) > 0 {
+		store.notifyAnalysisPruned()
+	}
 
 	return make([]error, len(batch)), mutations > 0, nil
 }
@@ -736,6 +739,9 @@ func (store *Store) applySQLBatchCacheEffects(batch []writeRequest, results []er
 			}
 		case writeSaveParsedAudit:
 			parsed := req.data.(ParsedAudit)
+			if store.caches != nil {
+				store.caches.insights.EvictAuditMeta(parsed.Result.AuditID)
+			}
 			if store.caches != nil && parsed.Turn != nil {
 				store.caches.turns.Invalidate()
 				var cMetas []cachedContentMeta
@@ -766,6 +772,7 @@ func (store *Store) applySQLBatchCacheEffects(batch []writeRequest, results []er
 				row := req.data.(AnalysisRow)
 				store.caches.insights.ConsumeFreshUnanalyzed([]string{row.AuditID})
 			}
+			store.notifyAnalysisPruned()
 		case writeSaveAnalysisBatch:
 			if store.caches != nil {
 				rows := req.data.([]AnalysisRow)
@@ -775,18 +782,39 @@ func (store *Store) applySQLBatchCacheEffects(batch []writeRequest, results []er
 				}
 				store.caches.insights.ConsumeFreshUnanalyzed(ids)
 			}
+			store.notifyAnalysisPruned()
 		case writeRestoreStagedChunks:
 			w := req.data.(*stagedRestoreWrite)
 			delete(store.inflightIDs, w.restore.AuditID)
 		case writeRecoverInterruptedAudits:
 			clear(store.inflightIDs)
-		case writeDeleteExpired, writeRemoveArchived:
+		case writeDeleteExpired:
 			if store.caches != nil {
 				store.caches.objects.Invalidate()
 				store.caches.turns.Invalidate()
 				store.caches.insights.Invalidate()
 			}
 			store.objectsMayExistInDB.Store(true)
+			if req.data.(*retentionRequest).Result.DeletedAudits > 0 {
+				store.notifyAnalysisPruned()
+			}
+		case writeRemoveArchived:
+			if store.caches != nil {
+				store.caches.objects.Invalidate()
+				store.caches.turns.Invalidate()
+				store.caches.insights.Invalidate()
+			}
+			store.objectsMayExistInDB.Store(true)
+			removedAny := false
+			for _, outcome := range req.data.(*archiveRemovalRequest).Result.Outcomes {
+				if outcome.Outcome == storage.ArchiveRemovalRemoved {
+					removedAny = true
+					break
+				}
+			}
+			if removedAny {
+				store.notifyAnalysisPruned()
+			}
 		}
 	}
 }

@@ -163,8 +163,8 @@ type objectMetaCache struct {
 }
 
 func newObjectMetaCache(contentMax, binaryMax int) *objectMetaCache {
-	halfC := max(contentMax/2, 64)
-	halfB := max(binaryMax/2, 64)
+	halfC := max(contentMax/2, 1)
+	halfB := max(binaryMax/2, 1)
 	return &objectMetaCache{
 		contentCap:    halfC,
 		contentActive: make(map[[32]byte]cachedContentMeta, 1024),
@@ -483,7 +483,7 @@ type turnParentCache struct {
 
 func newTurnParentCache(maxEntries int) *turnParentCache {
 	return &turnParentCache{
-		maxEntries:     max(maxEntries, 64),
+		maxEntries:     max(maxEntries, 1),
 		byTurnID:       make(map[string]*turnParentEntry, 512),
 		byResponseID:   make(map[respIDKey]*turnParentEntry, 256),
 		byConvKey:      make(map[convKey][]*turnParentEntry, 256),
@@ -696,6 +696,48 @@ func (o *turnParentOverlay) ConvKeyCandidates(protocol string, keyHash [32]byte,
 	return merged, true
 }
 
+func (o *turnParentOverlay) IsProtocolWarmed(protocol string) bool {
+	if o == nil {
+		return false
+	}
+	o.base.mu.Lock()
+	warmed := o.base.knownEmptyDB || o.base.protocolWarmed[protocol]
+	o.base.mu.Unlock()
+	if warmed {
+		return true
+	}
+	_, ok := o.warmedProtocols[protocol]
+	return ok
+}
+
+func (o *turnParentOverlay) IsConvKeyWarmed(ck convKey) bool {
+	if o == nil {
+		return false
+	}
+	o.base.mu.Lock()
+	warmed := o.base.knownEmptyDB || o.base.convKeyWarmed[ck]
+	o.base.mu.Unlock()
+	if warmed {
+		return true
+	}
+	_, ok := o.warmedConvKeys[ck]
+	return ok
+}
+
+func (o *turnParentOverlay) MergeProtocolCandidates(protocol string, dbList []*turnParentEntry, createdAtNS int64) []*turnParentEntry {
+	if o == nil {
+		return dbList
+	}
+	return mergeTurnListsDesc(o.byProtocol[protocol], dbList, createdAtNS, parentCandidateLimit)
+}
+
+func (o *turnParentOverlay) MergeConvKeyCandidates(ck convKey, dbList []*turnParentEntry, createdAtNS int64) []*turnParentEntry {
+	if o == nil {
+		return dbList
+	}
+	return mergeTurnListsDesc(o.byConvKey[ck], dbList, createdAtNS, parentCandidateLimit)
+}
+
 func (o *turnParentOverlay) RecordWarmProtocol(protocol string, entries []*turnParentEntry) {
 	if o.warmedProtocols == nil {
 		o.warmedProtocols = make(map[string][]*turnParentEntry, 4)
@@ -739,6 +781,10 @@ func (o *turnParentOverlay) Commit() {
 		}
 	}
 	for ck, list := range o.warmedConvKeys {
+		if _, exists := c.byConvKey[ck]; !exists && len(c.byConvKey) >= c.maxEntries {
+			c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
+			c.convKeyWarmed = make(map[convKey]bool, 256)
+		}
 		c.convKeyWarmed[ck] = true
 		for _, entry := range list {
 			c.byConvKey[ck] = insertTurnDesc(c.byConvKey[ck], entry, parentCandidateLimit)
@@ -749,6 +795,10 @@ func (o *turnParentOverlay) Commit() {
 		c.byProtocol[entry.Protocol] = insertTurnDesc(c.byProtocol[entry.Protocol], entry, parentCandidateLimit)
 		if entry.HasKeyHash {
 			ck := convKey{entry.Protocol, entry.KeyHash}
+			if _, exists := c.byConvKey[ck]; !exists && len(c.byConvKey) >= c.maxEntries {
+				c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
+				c.convKeyWarmed = make(map[convKey]bool, 256)
+			}
 			c.byConvKey[ck] = insertTurnDesc(c.byConvKey[ck], entry, parentCandidateLimit)
 		}
 	}
@@ -773,6 +823,12 @@ func (c *turnParentCache) putLocked(entry *turnParentEntry) {
 		if len(c.order) >= c.maxEntries {
 			evictID := c.order[0]
 			c.order = c.order[1:]
+			// Once any persisted turn is evicted from RAM, the cache no longer
+			// holds the full set of turns/conversations in PostgreSQL; clear
+			// knownEmptyDB so uncached response_ids and conversation keys always
+			// fall back to PostgreSQL instead of missing evicted parents.
+			c.knownEmptyDB = false
+			c.knownConvIDs = nil
 			if old, ok := c.byTurnID[evictID]; ok {
 				delete(c.byTurnID, evictID)
 				if old.ResponseID != "" {
@@ -787,6 +843,9 @@ func (c *turnParentCache) putLocked(entry *turnParentEntry) {
 	}
 	c.byTurnID[entry.TurnID] = entry
 	if c.knownEmptyDB && entry.ConversationID != "" {
+		if c.knownConvIDs == nil {
+			c.knownConvIDs = make(map[string]struct{}, 256)
+		}
 		c.knownConvIDs[entry.ConversationID] = struct{}{}
 	}
 	if entry.ResponseID != "" {
@@ -1046,6 +1105,16 @@ func (c *insightsLinkCache) GetAuditMeta(auditID string) (AnalysisAuditMeta, boo
 	}
 	c.mu.RUnlock()
 	return AnalysisAuditMeta{}, false
+}
+
+func (c *insightsLinkCache) EvictAuditMeta(auditID string) {
+	if auditID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.auditMetaActive, auditID)
+	delete(c.auditMetaWarm, auditID)
+	c.mu.Unlock()
 }
 
 func cloneAnalysisAuditMeta(m AnalysisAuditMeta) AnalysisAuditMeta {

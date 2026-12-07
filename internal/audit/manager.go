@@ -288,6 +288,25 @@ func (manager *Manager) MemoryInUse() int64 {
 	return manager.budget.Used()
 }
 
+// ReserveMemory charges size bytes against the process-wide plaintext memory
+// budget (audit.memory.global_bytes). It returns false without reserving when
+// size does not fit. Callers that receive true must call ReleaseMemory(size)
+// once the payload is released.
+func (manager *Manager) ReserveMemory(size int64) bool {
+	if manager == nil {
+		return true
+	}
+	return manager.budget.reserve(size)
+}
+
+// ReleaseMemory returns size bytes previously reserved with ReserveMemory.
+func (manager *Manager) ReleaseMemory(size int64) {
+	if manager == nil {
+		return
+	}
+	manager.budget.release(size)
+}
+
 // NewUnavailable constructs a manager that preserves configured admission
 // semantics when the database or key could not be initialized. Available mode
 // continues without an audit; strict mode is rejected by the proxy.

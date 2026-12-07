@@ -11,11 +11,13 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/conversation"
+	"llmapi-logger/internal/insights"
 	"llmapi-logger/internal/security"
 	"llmapi-logger/internal/storage"
 	"llmapi-logger/internal/storage/sqlite"
@@ -764,4 +766,263 @@ func testCipher(t *testing.T) *security.AESGCM {
 		t.Fatal(err)
 	}
 	return cipher
+}
+
+type blockingTestParser struct {
+	name    string
+	entered chan string
+	unblock chan struct{}
+}
+
+func (p *blockingTestParser) Name() string    { return p.name }
+func (p *blockingTestParser) Version() string { return "1" }
+func (p *blockingTestParser) Parse(ctx context.Context, input Input) Result {
+	select {
+	case p.entered <- input.AuditID:
+	default:
+	}
+	select {
+	case <-p.unblock:
+	case <-ctx.Done():
+	}
+	return Result{Status: StatusOK, RequestModel: "blocking-model"}
+}
+
+type blockingTestAnalyzer struct {
+	entered chan string
+	unblock chan struct{}
+	done    chan string
+}
+
+func (a *blockingTestAnalyzer) AnalyzeAudit(_ context.Context, in insights.Input) error {
+	if a.entered != nil {
+		select {
+		case a.entered <- in.AuditID:
+		default:
+		}
+	}
+	if a.unblock != nil {
+		<-a.unblock
+	}
+	if a.done != nil {
+		select {
+		case a.done <- in.AuditID:
+		default:
+		}
+	}
+	return nil
+}
+
+func TestParallelWorkerServicesMaintenanceTicksWhilePending(t *testing.T) {
+	t.Parallel()
+
+	cipher := testCipher(t)
+	store := newFakeStore("p-1", "test.blocking")
+	store.audits["p-2"] = sqlite.ParserAudit{
+		AuditID: "p-2", Protocol: "test", ParserName: "test.blocking", Path: "/test",
+		ForwardStatus: sqlite.ForwardCompleted, CaptureStatus: sqlite.CaptureComplete, ParseStatus: sqlite.ParsePending,
+	}
+	for _, id := range []string{"p-1", "p-2"} {
+		st, ch := encryptedStage(t, cipher, id, sqlite.StageRequestReceived, "application/json", "", []byte(`{}`))
+		k := stageKey(id, sqlite.StageRequestReceived)
+		store.stages[k], store.chunks[k] = st, ch
+	}
+
+	bp := &blockingTestParser{
+		name:    "test.blocking",
+		entered: make(chan string, 4),
+		unblock: make(chan struct{}),
+	}
+	worker, err := NewWorker(store, cipher, []Parser{bp}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.scanInterval = 15 * time.Millisecond
+	worker.SetConcurrency(2)
+	// Seed a pending release that retryProcessingReleases must service on tick
+	// even while all parallel slots remain continuously occupied.
+	worker.pendingReleases["stuck-release"] = struct{}{}
+
+	idleRan := make(chan struct{}, 1)
+	worker.AddIdleTask(func(context.Context) {
+		select {
+		case idleRan <- struct{}{}:
+		default:
+		}
+	})
+
+	if err := worker.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-bp.unblock:
+		default:
+			close(bp.unblock)
+		}
+		worker.Close()
+	}()
+
+	// Wait until both parallel workers are actively blocked inside Parse, so
+	// len(pending) == concurrency == 2.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-bp.entered:
+		case <-time.After(PipelineWait):
+			t.Fatalf("timed out waiting for blocking parser job %d", i)
+		}
+	}
+
+	// While both jobs remain blocked in pending, maintenance ticks must still
+	// fire and execute retryProcessingReleases + idle tasks.
+	select {
+	case <-idleRan:
+	case <-time.After(PipelineWait):
+		t.Fatal("maintenance tick starved: idle task did not run while parallel tasks were pending")
+	}
+
+	deadline := time.Now().Add(PipelineWait)
+	for {
+		store.mu.Lock()
+		releases := store.releaseCount
+		store.mu.Unlock()
+		if releases >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("maintenance tick starved: pending release not retried while parallel tasks were pending (releases=%d)", releases)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Unblock both parallel jobs and verify they complete cleanly.
+	close(bp.unblock)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-store.saved:
+		case <-time.After(PipelineWait):
+			t.Fatalf("timed out waiting for unblocked job %d to save", i)
+		}
+	}
+}
+
+func TestSubmitAnalyzedWithReleaseLifecycle(t *testing.T) {
+	t.Parallel()
+
+	cipher := testCipher(t)
+	store := newFakeStore("seed", "test.parser")
+	worker, err := NewWorker(store, cipher, []Parser{&recordingParser{name: "test.parser"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sampleInput := func() Input {
+		return Input{
+			AuditID: "an-1",
+			Headers: http.Header{"User-Agent": []string{"agent/1.0"}},
+			Request: BodySource{Present: true, Complete: true, Data: []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)},
+			Response: BodySource{Present: true, Complete: true, Data: []byte(`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`)},
+		}
+	}
+	sampleResult := func() Result {
+		return Result{
+			Status:     StatusOK,
+			ParsedJSON: []byte(`{"transient":"drop-me"}`),
+			Exchange: &ParsedExchange{
+				RequestRoot:   map[string]any{"model": "m"},
+				ResponseRoot:  map[string]any{"id": "r1"},
+				StreamState:   map[string]any{"chunk": 1},
+				ResponseArray: []any{"a"},
+			},
+		}
+	}
+
+	// Verify StripAnalyzedForQueue drops transient fields while preserving DOM roots,
+	// and AnalyzedPayloadBytes accounts for body, header, and DOM footprint.
+	in := sampleInput()
+	res := sampleResult()
+	StripAnalyzedForQueue(&in, &res)
+	if res.ParsedJSON != nil || res.Exchange.StreamState != nil || res.Exchange.ResponseArray != nil {
+		t.Fatalf("transient fields not stripped: parsed=%v stream=%v arr=%v", res.ParsedJSON, res.Exchange.StreamState, res.Exchange.ResponseArray)
+	}
+	if res.Exchange.RequestRoot == nil || res.Exchange.ResponseRoot == nil {
+		t.Fatal("DOM roots must be preserved after StripAnalyzedForQueue")
+	}
+	charged := AnalyzedPayloadBytes(in, res)
+	minExpected := int64(2*len(in.Request.Data) + 2*len(in.Response.Data) + len("User-Agent") + len("agent/1.0"))
+	if charged < minExpected {
+		t.Fatalf("AnalyzedPayloadBytes = %d, want >= %d", charged, minExpected)
+	}
+
+	// Case 1: no analyzer installed -> refused immediately and release called once.
+	var noAnalyzerReleases atomic.Int32
+	audit := storage.ParserAudit{AuditID: "no-analyzer", Protocol: "openai", ParserName: "openai.chat_completions"}
+	if worker.SubmitAnalyzedWithRelease(audit, nil, sampleInput(), sampleResult(), StatusOK, func() {
+		noAnalyzerReleases.Add(1)
+	}) {
+		t.Fatal("expected refusal when no analyzer is installed")
+	}
+	if noAnalyzerReleases.Load() != 1 {
+		t.Fatalf("no-analyzer release count = %d, want 1", noAnalyzerReleases.Load())
+	}
+
+	// Case 2: active analyzer -> release held until analyzer completes.
+	analyzer := &blockingTestAnalyzer{
+		entered: make(chan string, 1),
+		unblock: make(chan struct{}),
+		done:    make(chan string, 4),
+	}
+	worker.SetAnalyzer(analyzer)
+	if err := worker.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var activeReleases atomic.Int32
+	if !worker.SubmitAnalyzedWithRelease(storage.ParserAudit{AuditID: "active-1", Protocol: "openai", ParserName: "openai.chat_completions"}, nil, sampleInput(), sampleResult(), StatusOK, func() {
+		activeReleases.Add(1)
+	}) {
+		t.Fatal("expected SubmitAnalyzedWithRelease to succeed")
+	}
+	select {
+	case <-analyzer.entered:
+	case <-time.After(PipelineWait):
+		t.Fatal("analyzer did not start active-1")
+	}
+	if activeReleases.Load() != 0 {
+		t.Fatalf("release called prematurely while analyzer still running: %d", activeReleases.Load())
+	}
+
+	// Case 3: fill the queue while active-1 is blocked -> overflow is refused and
+	// released immediately; remaining queued items are released on Close().
+	var queuedReleases atomic.Int32
+	queuedCount := 0
+	for i := 0; i < FinalizeQueueCapacity; i++ {
+		id := fmt.Sprintf("queued-%d", i)
+		if !worker.SubmitAnalyzedWithRelease(storage.ParserAudit{AuditID: id, Protocol: "openai", ParserName: "openai.chat_completions"}, nil, sampleInput(), sampleResult(), StatusOK, func() {
+			queuedReleases.Add(1)
+		}) {
+			t.Fatalf("expected queue slot %d to accept item", i)
+		}
+		queuedCount++
+	}
+	var overflowReleases atomic.Int32
+	if worker.SubmitAnalyzedWithRelease(storage.ParserAudit{AuditID: "overflow", Protocol: "openai", ParserName: "openai.chat_completions"}, nil, sampleInput(), sampleResult(), StatusOK, func() {
+		overflowReleases.Add(1)
+	}) {
+		t.Fatal("expected overflow SubmitAnalyzedWithRelease to be refused")
+	}
+	if overflowReleases.Load() != 1 {
+		t.Fatalf("overflow release count = %d, want 1", overflowReleases.Load())
+	}
+
+	// Unblock active-1 and close worker: active-1 + every queued item must be
+	// released exactly once.
+	close(analyzer.unblock)
+	worker.Close()
+	if activeReleases.Load() != 1 {
+		t.Fatalf("active release count = %d, want 1", activeReleases.Load())
+	}
+	if int(queuedReleases.Load()) != queuedCount {
+		t.Fatalf("queued release count = %d, want %d", queuedReleases.Load(), queuedCount)
+	}
 }

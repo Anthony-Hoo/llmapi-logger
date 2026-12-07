@@ -312,19 +312,83 @@ func (worker *Worker) Submit(job FinalizeJob) bool {
 	return true
 }
 
+// HasAnalyzers reports whether an insights or project-identity analyzer is
+// currently installed on the worker.
+func (worker *Worker) HasAnalyzers() bool {
+	if worker == nil {
+		return false
+	}
+	worker.mu.Lock()
+	has := worker.analyzer != nil || worker.projectAnalyzer != nil
+	worker.mu.Unlock()
+	return has
+}
+
+// StripAnalyzedForQueue drops transient fields from an inline-parsed Input and
+// Result that asynchronous insights/project analyzers never read, minimizing
+// queued heap retention.
+func StripAnalyzedForQueue(_ *Input, result *Result) {
+	if result == nil {
+		return
+	}
+	result.ParsedJSON = nil
+	if result.Exchange != nil {
+		result.Exchange.StreamState = nil
+		result.Exchange.ResponseArray = nil
+	}
+}
+
+// AnalyzedPayloadBytes estimates the heap bytes retained by a queued inline
+// analysis job (raw body buffers, allowlisted headers, and decoded JSON DOM
+// trees) for charging against audit.memory.global_bytes.
+func AnalyzedPayloadBytes(input Input, result Result) int64 {
+	total := int64(len(input.Request.Data)) + int64(len(input.Response.Data)) + int64(len(result.ParsedJSON))
+	for name, values := range input.Headers {
+		total += int64(len(name))
+		for _, v := range values {
+			total += int64(len(v))
+		}
+	}
+	if result.Exchange != nil {
+		if result.Exchange.RequestRoot != nil {
+			total += int64(len(input.Request.Data))
+		}
+		if result.Exchange.ResponseRoot != nil {
+			total += int64(len(input.Response.Data))
+		}
+	}
+	return total
+}
+
 // SubmitAnalyzed enqueues an already-committed, inline-parsed audit for
 // asynchronous insights and project identity analysis, reusing its pre-decoded
 // Input and Result (including Result.Exchange). Returns false when the queue
 // is full or closed; the insights backfill will pick up the row later.
 func (worker *Worker) SubmitAnalyzed(audit storage.ParserAudit, input Input, result Result, savedStatus string) bool {
-	return worker.SubmitAnalyzedWithMeta(audit, nil, input, result, savedStatus)
+	return worker.SubmitAnalyzedWithRelease(audit, nil, input, result, savedStatus, nil)
 }
 
 // SubmitAnalyzedWithMeta is like SubmitAnalyzed and additionally supplies the
 // audit's AnalysisAuditMeta so insights.Runner.AnalyzeAuditWithMeta can skip
 // LoadAnalysisAuditMeta.
 func (worker *Worker) SubmitAnalyzedWithMeta(audit storage.ParserAudit, meta *storage.AnalysisAuditMeta, input Input, result Result, savedStatus string) bool {
-	if worker == nil || strings.TrimSpace(audit.AuditID) == "" {
+	return worker.SubmitAnalyzedWithRelease(audit, meta, input, result, savedStatus, nil)
+}
+
+// SubmitAnalyzedWithRelease enqueues an inline-parsed audit together with a
+// release callback (e.g. releasing audit.memory.global_bytes and zeroing
+// buffers). The worker guarantees release runs at most once on every exit
+// path: immediate refusal, completion, panic, or worker Close.
+func (worker *Worker) SubmitAnalyzedWithRelease(audit storage.ParserAudit, meta *storage.AnalysisAuditMeta, input Input, result Result, savedStatus string, release func()) bool {
+	var onceRelease func()
+	if release != nil {
+		onceRelease = sync.OnceFunc(release)
+	}
+	StripAnalyzedForQueue(&input, &result)
+	if worker == nil || strings.TrimSpace(audit.AuditID) == "" || !worker.HasAnalyzers() {
+		if onceRelease != nil {
+			onceRelease()
+		}
 		return false
 	}
 	var ownedMeta *storage.AnalysisAuditMeta
@@ -332,14 +396,19 @@ func (worker *Worker) SubmitAnalyzedWithMeta(audit storage.ParserAudit, meta *st
 		cp := *meta
 		ownedMeta = &cp
 	}
-	return worker.enqueueItem(workerQueueItem{
-		job:          FinalizeJob{Audit: audit},
+	job := FinalizeJob{Audit: audit, Release: onceRelease}
+	if !worker.enqueueItem(workerQueueItem{
+		job:          job,
 		analyzed:     true,
 		analysisMeta: ownedMeta,
 		input:        input,
 		result:       result,
 		savedStatus:  savedStatus,
-	}, FinalizeQueueCapacity)
+	}, FinalizeQueueCapacity) {
+		releaseJob(job)
+		return false
+	}
+	return true
 }
 
 // enqueueItem adds an item unless the worker is closed or limit items are
@@ -407,22 +476,36 @@ func (worker *Worker) run(ctx context.Context) {
 	defer worker.wait.Done()
 	ticker := time.NewTicker(worker.scanInterval)
 	defer ticker.Stop()
+	runTick := func() {
+		worker.retryProcessingReleases(ctx)
+		worker.scan(ctx)
+		worker.backfill(ctx)
+		worker.projectBackfill(ctx)
+		worker.runIdleTasks(ctx)
+	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ticker.C:
+			runTick()
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case item := <-worker.queue:
 			if item.analyzed {
-				worker.analyzeWithMeta(ctx, item.job.Audit, item.analysisMeta, item.input, item.result, item.savedStatus)
+				func() {
+					defer releaseJob(item.job)
+					worker.analyzeWithMeta(ctx, item.job.Audit, item.analysisMeta, item.input, item.result, item.savedStatus)
+				}()
 			} else {
 				worker.serve(ctx, item.job)
 			}
 		case <-ticker.C:
-			worker.retryProcessingReleases(ctx)
-			worker.scan(ctx)
-			worker.backfill(ctx)
-			worker.projectBackfill(ctx)
-			worker.runIdleTasks(ctx)
+			runTick()
 		}
 	}
 }
@@ -512,7 +595,26 @@ func (worker *Worker) runParallel(ctx context.Context, workCh chan<- *parallelTa
 		worker.commitParallelTask(ctx, head)
 	}
 
+	runTick := func() {
+		worker.retryProcessingReleases(ctx)
+		worker.scan(ctx)
+		worker.backfill(ctx)
+		worker.projectBackfill(ctx)
+		worker.runIdleTasks(ctx)
+	}
+
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		// Service any due maintenance tick even under continuous queue load so
+		// retryProcessingReleases, scans, backfills, and idle tasks are never
+		// starved while parallel tasks remain pending.
+		select {
+		case <-ticker.C:
+			runTick()
+		default:
+		}
 		if len(pending) == 0 {
 			select {
 			case <-ctx.Done():
@@ -520,11 +622,7 @@ func (worker *Worker) runParallel(ctx context.Context, workCh chan<- *parallelTa
 			case item := <-worker.queue:
 				dispatch(item)
 			case <-ticker.C:
-				worker.retryProcessingReleases(ctx)
-				worker.scan(ctx)
-				worker.backfill(ctx)
-				worker.projectBackfill(ctx)
-				worker.runIdleTasks(ctx)
+				runTick()
 			}
 			continue
 		}
@@ -536,6 +634,8 @@ func (worker *Worker) runParallel(ctx context.Context, workCh chan<- *parallelTa
 				commitHead()
 			case item := <-worker.queue:
 				dispatch(item)
+			case <-ticker.C:
+				runTick()
 			}
 			continue
 		}
@@ -544,6 +644,8 @@ func (worker *Worker) runParallel(ctx context.Context, workCh chan<- *parallelTa
 			return
 		case <-pending[0].done:
 			commitHead()
+		case <-ticker.C:
+			runTick()
 		}
 	}
 }

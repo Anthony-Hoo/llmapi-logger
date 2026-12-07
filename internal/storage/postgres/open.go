@@ -65,6 +65,11 @@ type Store struct {
 	// available-mode BeginAudit or same-batch cancel), Commit skips DELETE!
 	inflightIDs map[string]struct{}
 
+	// Optional post-commit callback invoked whenever retention, cold-archive
+	// removal, or re-analysis prunes audit_analysis / analysis_detail_objects
+	// so external runners (e.g. insights.MemoryLinkCache) can invalidate.
+	onAnalysisPruned atomic.Pointer[func()]
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -122,7 +127,7 @@ func OpenWithLogger(ctx context.Context, dsn string, logger *slog.Logger) (*Stor
 		recoveryWake: make(chan struct{}, 1), logger: logger, caches: newWriterCaches(),
 		inflightIDs: make(map[string]struct{}, 64)}
 	var hasTurns, hasObjects, hasConvs bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns), EXISTS(SELECT 1 FROM content_objects), EXISTS(SELECT 1 FROM conversations)`).Scan(&hasTurns, &hasObjects, &hasConvs); err == nil {
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns), EXISTS(SELECT 1 FROM content_objects) OR EXISTS(SELECT 1 FROM binary_objects), EXISTS(SELECT 1 FROM conversations)`).Scan(&hasTurns, &hasObjects, &hasConvs); err == nil {
 		if !hasTurns && !hasConvs {
 			store.caches.turns.SetKnownEmptyDB(true)
 		}
@@ -144,6 +149,30 @@ func OpenWithLogger(ctx context.Context, dsn string, logger *slog.Logger) (*Stor
 	store.healthy.Store(true)
 	go store.runWriter()
 	return store, nil
+}
+
+// SetOnAnalysisPruned registers a callback invoked strictly after any committed
+// write that deletes audits or prunes analysis_detail_objects (retention
+// DeleteExpired, cold-archive RemoveArchived, or re-analysis detail-chain
+// pruning). Passing nil clears the callback.
+func (store *Store) SetOnAnalysisPruned(fn func()) {
+	if store == nil {
+		return
+	}
+	if fn == nil {
+		store.onAnalysisPruned.Store(nil)
+		return
+	}
+	store.onAnalysisPruned.Store(&fn)
+}
+
+func (store *Store) notifyAnalysisPruned() {
+	if store == nil {
+		return
+	}
+	if p := store.onAnalysisPruned.Load(); p != nil && *p != nil {
+		(*p)()
+	}
 }
 
 // Close drains accepted writes then closes the pinned backend, releasing ownership.

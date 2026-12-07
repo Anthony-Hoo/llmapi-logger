@@ -295,7 +295,11 @@ func installInsights(worker *parser.Worker, store runtimeStore, batcher *derived
 	if err != nil {
 		return err
 	}
-	runner.SetLinkCache(insights.NewMemoryLinkCache(0, 0, 0))
+	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
+	runner.SetLinkCache(linkCache)
+	if prunable, ok := store.(interface{ SetOnAnalysisPruned(func()) }); ok {
+		prunable.SetOnAnalysisPruned(linkCache.InvalidateAll)
+	}
 	worker.SetHeaderAllowlist(vocabulary.HeaderAllowlist())
 	worker.SetAnalyzer(runner)
 	return nil
@@ -344,7 +348,26 @@ func installInlineFinalizer(manager *audit.Manager, store runtimeStore, cipher s
 			OK:          true,
 			ParsedAudit: outcome.ParsedAudit,
 			PostCommit: func(meta storage.AnalysisAuditMeta) {
-				worker.SubmitAnalyzedWithMeta(auditRecord, &meta, input, result, savedStatus)
+				if !worker.HasAnalyzers() {
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					return
+				}
+				parser.StripAnalyzedForQueue(&input, &result)
+				charged := parser.AnalyzedPayloadBytes(input, result)
+				if !manager.ReserveMemory(charged) {
+					// Under global memory budget pressure, drop plaintext
+					// immediately and let the asynchronous backfill recover
+					// insights/project identity from storage.
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					return
+				}
+				worker.SubmitAnalyzedWithRelease(auditRecord, &meta, input, result, savedStatus, func() {
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					manager.ReleaseMemory(charged)
+				})
 			},
 		}
 	})
