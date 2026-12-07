@@ -377,12 +377,56 @@ func (worker *Worker) bodyReconstructor() Reconstructor {
 // the application is assembled, before Start. The watermark is sound only
 // because they do not change after the first pass: audits parsed while no
 // analyzer was installed were never reported to backfillLater.
+func (worker *Worker) drainRequeuedAnalysis() {
+	worker.mu.Lock()
+	if len(worker.requeueAnalysis) == 0 && !worker.requeueAnalysisOverflow {
+		worker.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(worker.requeueAnalysis))
+	for id := range worker.requeueAnalysis {
+		ids = append(ids, id)
+	}
+	overflow := worker.requeueAnalysisOverflow
+	worker.requeueAnalysis = nil
+	worker.requeueAnalysisOverflow = false
+	worker.mu.Unlock()
+
+	sort.Strings(ids)
+	if overflow {
+		worker.backfillMark.lower(nil)
+	}
+	for _, auditID := range ids {
+		delete(worker.backfillSkipped, auditID)
+		retry, waiting := worker.backfillRetry[auditID]
+		if !waiting {
+			if len(worker.backfillRetry) >= backfillRetryCap {
+				worker.backfillMark.lower(nil)
+				continue
+			}
+			if worker.backfillRetry == nil {
+				worker.backfillRetry = make(map[string]*backfillRetry)
+			}
+			worker.backfillRetry[auditID] = &backfillRetry{}
+		} else if retry.attempts == 0 {
+			retry.pass = 0
+		}
+		if worker.backfillMark.open {
+			worker.backfillRetryQueue = append(worker.backfillRetryQueue, auditID)
+		}
+	}
+	if !worker.backfillMark.open {
+		worker.backfillNextScan = time.Time{}
+	}
+}
+
 func (worker *Worker) backfill(ctx context.Context) int {
 	analyzer := worker.auditAnalyzer()
 	store, listable := worker.store.(BackfillStore)
 	if analyzer == nil || !listable || ctx.Err() != nil || len(worker.queue) > 0 {
 		return 0
 	}
+	worker.drainRequeuedAnalysis()
 	mark := &worker.backfillMark
 	if !mark.open {
 		if worker.now().Before(worker.backfillNextScan) {

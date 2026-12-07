@@ -93,6 +93,13 @@ func assembleOrgReports(assembly orgAssembly) (*orgreport.Service, error) {
 		allowlist := append(assembly.vocabulary.HeaderAllowlist(), assembly.vocabulary.ProjectHeaderAllowlist()...)
 		assembly.worker.SetHeaderAllowlist(allowlist)
 		assembly.worker.SetProjectAnalyzer(runner)
+		if assembly.batcher != nil {
+			assembly.batcher.SetOnProjectPersistFailed(func(auditIDs []string) {
+				for _, id := range auditIDs {
+					assembly.worker.RequeueProjectIdentity(id)
+				}
+			})
+		}
 		// Weekly snapshots ride the parser idle cadence; the tick only
 		// starts a guarded goroutine and never blocks parsing.
 		assembly.worker.AddIdleTask(service.SnapshotTick)

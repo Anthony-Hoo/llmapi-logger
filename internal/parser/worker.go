@@ -125,6 +125,16 @@ type Worker struct {
 	closed  bool
 	cancel  context.CancelFunc
 	wait    sync.WaitGroup
+
+	// Thread-safe explicit requeue sets (guarded by mu) drained by the parser
+	// coordinator goroutine at the start of backfill/projectBackfill. Prevents
+	// audits whose inline handoff was dropped (memory budget or queue full) or
+	// whose async batch persistence failed from being stranded behind covered
+	// watermarks.
+	requeueAnalysis         map[string]struct{}
+	requeueAnalysisOverflow bool
+	requeueProject          map[string]struct{}
+	requeueProjectOverflow  bool
 }
 
 // NewWorker validates and indexes the configured protocol parsers.
@@ -174,6 +184,18 @@ func (worker *Worker) SetConcurrency(n int) {
 	}
 	worker.mu.Lock()
 	worker.concurrency = n
+	worker.mu.Unlock()
+}
+
+// SetScanInterval overrides the periodic maintenance tick cadence used for
+// pending scans, release retries, backfills, and idle tasks. Non-positive
+// values are ignored. Call it before Start.
+func (worker *Worker) SetScanInterval(d time.Duration) {
+	if worker == nil || d <= 0 {
+		return
+	}
+	worker.mu.Lock()
+	worker.scanInterval = d
 	worker.mu.Unlock()
 }
 
@@ -322,6 +344,57 @@ func (worker *Worker) HasAnalyzers() bool {
 	has := worker.analyzer != nil || worker.projectAnalyzer != nil
 	worker.mu.Unlock()
 	return has
+}
+
+// RequeueAnalysis registers auditID for insights backfill even when the
+// backfill watermark has already advanced past its StartedAtNS (for example,
+// when an inline handoff was dropped under memory/queue pressure or an
+// asynchronous batch save failed). Safe to call from any goroutine.
+func (worker *Worker) RequeueAnalysis(auditID string) {
+	if worker == nil || strings.TrimSpace(auditID) == "" {
+		return
+	}
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if worker.analyzer == nil {
+		return
+	}
+	if _, exists := worker.requeueAnalysis[auditID]; exists {
+		return
+	}
+	if len(worker.requeueAnalysis) >= backfillRetryCap {
+		worker.requeueAnalysisOverflow = true
+		return
+	}
+	if worker.requeueAnalysis == nil {
+		worker.requeueAnalysis = make(map[string]struct{})
+	}
+	worker.requeueAnalysis[auditID] = struct{}{}
+}
+
+// RequeueProjectIdentity registers auditID for project-identity backfill even
+// when the project backfill watermark has already advanced past it. Safe to
+// call from any goroutine.
+func (worker *Worker) RequeueProjectIdentity(auditID string) {
+	if worker == nil || strings.TrimSpace(auditID) == "" {
+		return
+	}
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if worker.projectAnalyzer == nil {
+		return
+	}
+	if _, exists := worker.requeueProject[auditID]; exists {
+		return
+	}
+	if len(worker.requeueProject) >= backfillRetryCap {
+		worker.requeueProjectOverflow = true
+		return
+	}
+	if worker.requeueProject == nil {
+		worker.requeueProject = make(map[string]struct{})
+	}
+	worker.requeueProject[auditID] = struct{}{}
 }
 
 // StripAnalyzedForQueue drops transient fields from an inline-parsed Input and

@@ -1219,6 +1219,26 @@ SELECT * FROM UNNEST(
 	// Bulk binary_objects, content_objects, HOT v3_ref_count updates, refs, conversations, turns.
 	var stagedContents []cachedContentMeta
 	var stagedBinaries []cachedBinaryMeta
+	// Also stage persisted metadata loaded from PG during cold lookup so subsequent
+	// native commits hit objectMetaCache with PG's exact stored DataDigest.
+	for _, rawH := range coldContentLookup {
+		var h [32]byte
+		copy(h[:], rawH)
+		if _, isNew := newContentObjs[h]; !isNew {
+			if m, ok := batchContent[h]; ok {
+				stagedContents = append(stagedContents, m)
+			}
+		}
+	}
+	for _, rawH := range coldBinaryLookup {
+		var h [32]byte
+		copy(h[:], rawH)
+		if _, isNew := newBinaryObjs[h]; !isNew {
+			if m, ok := batchBinary[h]; ok {
+				stagedBinaries = append(stagedBinaries, m)
+			}
+		}
+	}
 
 	if len(newBinaryObjs) > 0 {
 		m := len(newBinaryObjs)

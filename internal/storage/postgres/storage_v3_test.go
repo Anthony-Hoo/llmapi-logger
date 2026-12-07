@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -300,8 +302,20 @@ func makeV3TestAudit(
 
 func prepareV3Turn(t *testing.T, store *Store, cipher security.Cipher, auditID, prevRespID, respID string, createdAt int64, msgs []map[string]any, reply string) auditmodel.PreparedTurn {
 	t.Helper()
-	items := make([]auditmodel.Item, len(msgs))
-	for i, m := range msgs {
+	rawMsgs, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatalf("marshal msgs %s: %v", auditID, err)
+	}
+	var origMsgs []any
+	if err := json.Unmarshal(rawMsgs, &origMsgs); err != nil {
+		t.Fatalf("unmarshal orig msgs %s: %v", auditID, err)
+	}
+	var itemMsgs []map[string]any
+	if err := json.Unmarshal(rawMsgs, &itemMsgs); err != nil {
+		t.Fatalf("unmarshal item msgs %s: %v", auditID, err)
+	}
+	items := make([]auditmodel.Item, len(itemMsgs))
+	for i, m := range itemMsgs {
 		items[i] = auditmodel.Item{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: m}
 	}
 	respItems := []auditmodel.Item{{Slot: auditmodel.SlotOutput, Kind: "assistant_message", Value: map[string]any{"role": "assistant", "content": reply}}}
@@ -315,7 +329,7 @@ func prepareV3Turn(t *testing.T, store *Store, cipher security.Cipher, auditID, 
 		ResponseEnvelope:   map[string]any{"id": respID, "model": "gpt-4o", "object": "chat.completion", "choices": []any{auditmodel.ItemMarker(0)}},
 		RequestItems:       items,
 		ResponseItems:      respItems,
-		RequestOriginal:    map[string]any{"model": "gpt-4o", "stream": false, "messages": msgs},
+		RequestOriginal:    map[string]any{"model": "gpt-4o", "stream": false, "messages": origMsgs},
 		ResponseOriginal:   map[string]any{"id": respID, "model": "gpt-4o", "object": "chat.completion", "choices": []any{map[string]any{"role": "assistant", "content": reply}}},
 		PreviousResponseID: prevRespID,
 		ResponseID:         respID,
@@ -1422,6 +1436,183 @@ func TestV3OutOfOrderParentCandidatesRefillAfterCutoff(t *testing.T) {
 
 	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
 		t.Fatalf("VerifyIntegrityPayloads after out-of-order refill: %v", err)
+	}
+}
+
+// TestV3DeduplicatedObjectCiphertextIntegrityDigest verifies that when multiple
+// concurrent/parallel turns prepare the SAME previously unseen content_object
+// and binary_object with different AES-GCM random nonces:
+//  1. Parallel SaveParsedAudit (SQL path, ON CONFLICT DO NOTHING) never poisons
+//     objectMetaCache with a skipped duplicate nonce's DataDigest, so subsequent
+//     native CommitAndFinalizeAudit turns sign with PG's true persisted digest.
+//  2. Concurrent CommitAndFinalizeAudit (native pgx path) in the SAME batch, and
+//     across batches after cache eviction, always sign and cache the single
+//     persisted ciphertext's DataDigest so VerifyIntegrityPayloads passes 100%.
+func TestV3DeduplicatedObjectCiphertextIntegrityDigest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x6f}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Multimodal message carrying both a shared content_object and a shared binary_object.
+	// Using base64 >= 64 bytes ensures auditmodel extracts it into binary_objects.
+	sharedPayload := bytes.Repeat([]byte("llmapi-shared-binary-payload-0123456789!"), 4)
+	sharedDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(sharedPayload)
+	sharedMsgSQL := map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "text", "text": "shared sql dedup message alpha"},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": sharedDataURL}},
+		},
+	}
+
+	// 1. Two parallel SaveParsedAudit calls preparing the SAME unseen content & binary
+	//    objects BEFORE either commits (producing different AES-GCM nonces).
+	for _, id := range []string{"sql-dup-1", "sql-dup-2"} {
+		ca := makeV3TestAudit(t, cipher, id, 1000, 1100, nil, false, false, []byte(`{}`))
+		if _, err := store.CommitAndFinalizeAudit(ctx, ca); err != nil {
+			t.Fatalf("CommitAndFinalizeAudit unparsed %s: %v", id, err)
+		}
+		if claimed, err := store.ClaimPendingParse(ctx, id); err != nil || !claimed {
+			t.Fatalf("ClaimPendingParse %s: claimed=%v err=%v", id, claimed, err)
+		}
+	}
+	sqlTurn1 := prepareV3Turn(t, store, cipher, "sql-dup-1", "", "resp-sql-1", 1100, []map[string]any{sharedMsgSQL}, "sql reply 1")
+	sqlTurn2 := prepareV3Turn(t, store, cipher, "sql-dup-2", "", "resp-sql-2", 1200, []map[string]any{sharedMsgSQL}, "sql reply 2")
+	if len(sqlTurn1.Binaries) == 0 || len(sqlTurn2.Binaries) == 0 {
+		t.Fatalf("expected extracted binary object in both sql turns: len1=%d len2=%d", len(sqlTurn1.Binaries), len(sqlTurn2.Binaries))
+	}
+	if bytes.Equal(sqlTurn1.Binaries[0].DataEnc, sqlTurn2.Binaries[0].DataEnc) {
+		t.Fatal("expected distinct AES-GCM ciphertexts for independently prepared binary objects")
+	}
+	model := "gpt-4o"
+	for _, pair := range []struct {
+		id   string
+		turn *auditmodel.PreparedTurn
+		ts   int64
+	}{
+		{"sql-dup-1", &sqlTurn1, 1105},
+		{"sql-dup-2", &sqlTurn2, 1205},
+	} {
+		if err := store.SaveParsedAudit(ctx, ParsedAudit{
+			Result: ParsedResult{
+				AuditID:       pair.id,
+				ParserName:    "openai.chat_completions",
+				ParserVersion: "3",
+				Status:        ParseOK,
+				RequestModel:  &model,
+				ResponseModel: &model,
+				ParsedAtNS:    pair.ts,
+			},
+			Turn: pair.turn,
+		}); err != nil {
+			t.Fatalf("SaveParsedAudit %s: %v", pair.id, err)
+		}
+	}
+
+	// Now native CommitAndFinalizeAudit reuses those SQL-inserted objects (first cold-loads
+	// PG's true DataDigest & warms cache; second hits warm cache).
+	nativeAfterSQL1 := prepareV3Turn(t, store, cipher, "native-after-sql-1", "", "resp-nas-1", 2000, []map[string]any{sharedMsgSQL}, "native after sql 1")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "native-after-sql-1", 1900, 2000, &nativeAfterSQL1, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit native-after-sql-1: %v", err)
+	}
+	nativeAfterSQL2 := prepareV3Turn(t, store, cipher, "native-after-sql-2", "", "resp-nas-2", 2100, []map[string]any{sharedMsgSQL}, "native after sql 2")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "native-after-sql-2", 2050, 2100, &nativeAfterSQL2, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit native-after-sql-2: %v", err)
+	}
+
+	// 2. Concurrent native CommitAndFinalizeAudit calls in the SAME batch preparing the
+	//    SAME unseen content_object & binary_object with distinct AES-GCM nonces.
+	sharedPayload2 := bytes.Repeat([]byte("llmapi-native-batch-binary-payload-987654!"), 4)
+	sharedDataURL2 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(sharedPayload2)
+	sharedMsgNative := map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "text", "text": "shared native same-batch message beta"},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": sharedDataURL2}},
+		},
+	}
+	natTurn1 := prepareV3Turn(t, store, cipher, "nat-same-1", "", "resp-ns-1", 3000, []map[string]any{sharedMsgNative}, "nat reply 1")
+	natTurn2 := prepareV3Turn(t, store, cipher, "nat-same-2", "", "resp-ns-2", 3100, []map[string]any{sharedMsgNative}, "nat reply 2")
+	if len(natTurn1.Binaries) == 0 || bytes.Equal(natTurn1.Binaries[0].DataEnc, natTurn2.Binaries[0].DataEnc) {
+		t.Fatal("expected distinct AES-GCM ciphertexts for concurrent native turns")
+	}
+	aud1 := makeV3TestAudit(t, cipher, "nat-same-1", 2900, 3000, &natTurn1, false, false, []byte(`{}`))
+	aud2 := makeV3TestAudit(t, cipher, "nat-same-2", 3050, 3100, &natTurn2, false, false, []byte(`{}`))
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[0] = store.CommitAndFinalizeAudit(ctx, aud1)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[1] = store.CommitAndFinalizeAudit(ctx, aud2)
+	}()
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent CommitAndFinalizeAudit[%d]: %v", i, err)
+		}
+	}
+
+	// 3. Across batches AFTER cache eviction: prepare a fresh turn with Reused=false
+	//    (fresh nonce, bypassing meta lookup) so it hits cold PG lookup & deduplication.
+	store.caches.objects.Invalidate()
+	store.objectsMayExistInDB.Store(true)
+	natEvictTurn := prepareV3Turn(t, store, cipher, "nat-post-evict", "", "resp-npe-1", 4000, []map[string]any{sharedMsgNative}, "nat post evict reply")
+	// Force fresh encryption (Reused=false, new nonces) on a second turn prepared with no lookup.
+	makeNativeMsg := func() map[string]any {
+		return map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": "shared native same-batch message beta"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": sharedDataURL2}},
+			},
+		}
+	}
+	noLookupTurn, err := auditmodel.Prepare(auditmodel.Turn{
+		AuditID:          "nat-fresh-nonce-after-evict",
+		Protocol:         "openai",
+		ParserName:       "openai.chat_completions",
+		RequestLayout:    auditmodel.LayoutOpenAIChatRequest,
+		ResponseLayout:   auditmodel.LayoutMarkerEnvelope,
+		RequestEnvelope:  map[string]any{"model": "gpt-4o", "stream": false},
+		ResponseEnvelope: map[string]any{"id": "resp-nfna-1", "model": "gpt-4o", "object": "chat.completion", "choices": []any{auditmodel.ItemMarker(0)}},
+		RequestItems:     []auditmodel.Item{{Slot: auditmodel.SlotMessages, Kind: "user_message", Value: makeNativeMsg()}},
+		ResponseItems:    []auditmodel.Item{{Slot: auditmodel.SlotOutput, Kind: "assistant_message", Value: map[string]any{"role": "assistant", "content": "fresh nonce reply"}}},
+		RequestOriginal:  map[string]any{"model": "gpt-4o", "stream": false, "messages": []any{makeNativeMsg()}},
+		ResponseOriginal: map[string]any{"id": "resp-nfna-1", "model": "gpt-4o", "object": "chat.completion", "choices": []any{map[string]any{"role": "assistant", "content": "fresh nonce reply"}}},
+		ResponseID:       "resp-nfna-1",
+		CreatedAtNS:      4100,
+	}, cipher)
+	if err != nil {
+		t.Fatalf("prepare noLookupTurn: %v", err)
+	}
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "nat-post-evict", 3900, 4000, &natEvictTurn, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit nat-post-evict: %v", err)
+	}
+	// Evict again so noLookupTurn hits cold PG lookup with Reused=false & fresh nonces.
+	store.caches.objects.Invalidate()
+	store.objectsMayExistInDB.Store(true)
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "nat-fresh-nonce-after-evict", 4050, 4100, &noLookupTurn, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("CommitAndFinalizeAudit nat-fresh-nonce-after-evict: %v", err)
+	}
+
+	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
+		t.Fatalf("VerifyIntegrityPayloads failed after deduplicated ciphertext commits: %v", err)
 	}
 }
 

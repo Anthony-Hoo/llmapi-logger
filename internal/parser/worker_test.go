@@ -1026,3 +1026,139 @@ func TestSubmitAnalyzedWithReleaseLifecycle(t *testing.T) {
 		t.Fatalf("queued release count = %d, want %d", queuedReleases.Load(), queuedCount)
 	}
 }
+
+type requeueBackfillFakeStore struct {
+	*fakeStore
+	horizonNS int64
+}
+
+func (s *requeueBackfillFakeStore) AnalysisBackfillHorizon(context.Context) (storage.AnalysisBackfillCursor, bool, error) {
+	return storage.AnalysisBackfillCursor{StartedAtNS: s.horizonNS, AuditID: "newer-horizon"}, true, nil
+}
+
+func (s *requeueBackfillFakeStore) ListAnalysisBackfillCandidates(_ context.Context, _ int, after *storage.AnalysisBackfillCursor, _ int) ([]storage.AnalysisBackfillCandidate, error) {
+	// Never list "old-stranded" (StartedAtNS=1000) once after is at or past horizonNS (2000).
+	if after != nil && after.StartedAtNS >= s.horizonNS {
+		return nil, nil
+	}
+	return nil, nil
+}
+
+func (s *requeueBackfillFakeStore) ProjectBackfillHorizon(context.Context) (storage.ProjectBackfillCursor, bool, error) {
+	return storage.ProjectBackfillCursor{StartedAtNS: s.horizonNS, AuditID: "newer-horizon"}, true, nil
+}
+
+func (s *requeueBackfillFakeStore) ListProjectIdentityBackfillCandidates(_ context.Context, _ int, after, _ *storage.ProjectBackfillCursor, _ int) ([]storage.ProjectBackfillCandidate, error) {
+	if after != nil && after.StartedAtNS >= s.horizonNS {
+		return nil, nil
+	}
+	return nil, nil
+}
+
+type recordingProjectAnalyzer struct {
+	mu    sync.Mutex
+	saved []string
+}
+
+func (a *recordingProjectAnalyzer) AnalyzeAudit(_ context.Context, in insights.Input) error {
+	a.mu.Lock()
+	a.saved = append(a.saved, in.AuditID)
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *recordingProjectAnalyzer) Save(_ context.Context, in insights.Input, _ bool) error {
+	return a.AnalyzeAudit(context.Background(), in)
+}
+
+func (a *recordingProjectAnalyzer) Strong(insights.Input) bool { return false }
+
+func TestRequeueAnalysisAndProjectIdentityRecoverAuditsBehindCoveredWatermark(t *testing.T) {
+	t.Parallel()
+
+	cipher := testCipher(t)
+	base := newFakeStore("old-stranded", "test.parser")
+	base.audits["old-stranded"] = sqlite.ParserAudit{
+		AuditID: "old-stranded", Protocol: "test", ParserName: "test.parser", Path: "/test",
+		ForwardStatus: sqlite.ForwardCompleted, CaptureStatus: sqlite.CaptureComplete, ParseStatus: StatusOK,
+	}
+	st, ch := encryptedStage(t, cipher, "old-stranded", sqlite.StageRequestReceived, "application/json", "", []byte(`{"model":"m"}`))
+	k := stageKey("old-stranded", sqlite.StageRequestReceived)
+	base.stages[k], base.chunks[k] = st, ch
+
+	store := &requeueBackfillFakeStore{fakeStore: base, horizonNS: 2000}
+	worker, err := NewWorker(store, cipher, []Parser{&recordingParser{name: "test.parser"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var analyzed []string
+	var analyzedMu sync.Mutex
+	worker.SetAnalyzer(analyzerFunc(func(_ context.Context, in insights.Input) error {
+		analyzedMu.Lock()
+		analyzed = append(analyzed, in.AuditID)
+		analyzedMu.Unlock()
+		return nil
+	}))
+	projAnalyzer := &recordingProjectAnalyzer{}
+	worker.SetProjectAnalyzer(projAnalyzer)
+
+	// Run initial backfill passes so BOTH backfillMark.covered and
+	// projectMark.covered advance to StartedAtNS=2000 and set nextScan 10m out.
+	worker.backfill(context.Background())
+	worker.projectBackfill(context.Background())
+	if worker.backfillMark.covered == nil || worker.backfillMark.covered.StartedAtNS != 2000 {
+		t.Fatalf("expected backfillMark.covered at 2000, got %+v", worker.backfillMark.covered)
+	}
+	if worker.projectMark.covered == nil || worker.projectMark.covered.StartedAtNS != 2000 {
+		t.Fatalf("expected projectMark.covered at 2000, got %+v", worker.projectMark.covered)
+	}
+
+	// Simulate an older audit (StartedAtNS=1000 < covered=2000) dropped from
+	// inline handoff or failed in async batch persistence.
+	worker.RequeueAnalysis("old-stranded")
+	worker.RequeueProjectIdentity("old-stranded")
+
+	// Next backfill tick must run immediately (ignoring 10m cooldown) and
+	// recover old-stranded even though List*BackfillCandidates returns nothing
+	// after covered=2000.
+	if n := worker.backfill(context.Background()); n != 1 {
+		t.Fatalf("backfill attempted = %d, want 1", n)
+	}
+	if n := worker.projectBackfill(context.Background()); n != 1 {
+		t.Fatalf("projectBackfill attempted = %d, want 1", n)
+	}
+
+	analyzedMu.Lock()
+	gotAnalyzed := append([]string(nil), analyzed...)
+	analyzedMu.Unlock()
+	if len(gotAnalyzed) != 1 || gotAnalyzed[0] != "old-stranded" {
+		t.Fatalf("analyzed = %v, want [old-stranded]", gotAnalyzed)
+	}
+	projAnalyzer.mu.Lock()
+	gotProj := append([]string(nil), projAnalyzer.saved...)
+	projAnalyzer.mu.Unlock()
+	if len(gotProj) != 1 || gotProj[0] != "old-stranded" {
+		t.Fatalf("project saved = %v, want [old-stranded]", gotProj)
+	}
+	// Watermark remained intact at 2000 (not unnecessarily wiped under cap).
+	if worker.backfillMark.covered == nil || worker.backfillMark.covered.StartedAtNS != 2000 {
+		t.Fatalf("expected backfillMark.covered to stay at 2000, got %+v", worker.backfillMark.covered)
+	}
+
+	// Overflow path: when requeue cap overflows, watermark must lower to nil so
+	// no audit can ever be lost.
+	worker.mu.Lock()
+	worker.requeueAnalysisOverflow = true
+	worker.mu.Unlock()
+	worker.drainRequeuedAnalysis()
+	worker.backfillMark.begin(nil)
+	if worker.backfillMark.passAfter != nil {
+		t.Fatalf("expected overflow to lower passAfter to nil, got %+v", worker.backfillMark.passAfter)
+	}
+}
+
+type analyzerFunc func(context.Context, insights.Input) error
+
+func (f analyzerFunc) AnalyzeAudit(ctx context.Context, in insights.Input) error {
+	return f(ctx, in)
+}

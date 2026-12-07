@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -161,12 +162,56 @@ func (worker *Worker) projectBackfillLater(auditID string, position *keyset) {
 // it over through projectBackfillLater. The project analyzer is installed
 // only before Start and must not change afterwards, or audits analysed
 // without it would sit below the watermark with no identity.
+func (worker *Worker) drainRequeuedProject() {
+	worker.mu.Lock()
+	if len(worker.requeueProject) == 0 && !worker.requeueProjectOverflow {
+		worker.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(worker.requeueProject))
+	for id := range worker.requeueProject {
+		ids = append(ids, id)
+	}
+	overflow := worker.requeueProjectOverflow
+	worker.requeueProject = nil
+	worker.requeueProjectOverflow = false
+	worker.mu.Unlock()
+
+	sort.Strings(ids)
+	if overflow {
+		worker.projectMark.lower(nil)
+	}
+	for _, auditID := range ids {
+		delete(worker.projectSkipped, auditID)
+		retry, waiting := worker.projectRetry[auditID]
+		if !waiting {
+			if len(worker.projectRetry) >= backfillRetryCap {
+				worker.projectMark.lower(nil)
+				continue
+			}
+			if worker.projectRetry == nil {
+				worker.projectRetry = make(map[string]*backfillRetry)
+			}
+			worker.projectRetry[auditID] = &backfillRetry{}
+		} else if retry.attempts == 0 {
+			retry.pass = 0
+		}
+		if worker.projectMark.open {
+			worker.projectRetryQueue = append(worker.projectRetryQueue, auditID)
+		}
+	}
+	if !worker.projectMark.open {
+		worker.projectNextScan = time.Time{}
+	}
+}
+
 func (worker *Worker) projectBackfill(ctx context.Context) int {
 	analyzer := worker.currentProjectAnalyzer()
 	store, listable := worker.store.(ProjectBackfillStore)
 	if analyzer == nil || !listable || ctx.Err() != nil || len(worker.queue) > 0 {
 		return 0
 	}
+	worker.drainRequeuedProject()
 	mark := &worker.projectMark
 	if !mark.open {
 		if worker.now().Before(worker.projectNextScan) {

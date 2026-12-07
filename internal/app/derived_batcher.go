@@ -51,7 +51,8 @@ type derivedBatcher struct {
 	cacheMu                 sync.RWMutex
 	analysisFailEpoch       uint64
 	lastAnalysisSaveEpoch   atomic.Uint64
-	onAnalysisPersistFailed func()
+	onAnalysisPersistFailed func([]string)
+	onProjectPersistFailed  func([]string)
 }
 
 func newDerivedBatcher(store runtimeStore, logger *slog.Logger) *derivedBatcher {
@@ -122,11 +123,11 @@ func (b *derivedBatcher) Close() {
 }
 
 // SetOnAnalysisPersistFailed registers an optional callback (typically
-// MemoryLinkCache.InvalidateAll) invoked whenever an asynchronous analysis
-// batch and its per-row fallback fail to persist any row. The callback runs
-// while the batcher's cache-epoch lock is held and must not re-enter the
-// batcher.
-func (b *derivedBatcher) SetOnAnalysisPersistFailed(fn func()) {
+// MemoryLinkCache.InvalidateAll plus parser.Worker.RequeueAnalysis) invoked
+// with the unpersisted audit IDs whenever an asynchronous analysis batch and
+// its per-row fallback fail. The callback runs while the batcher's cache-epoch
+// lock is held and must not re-enter the batcher.
+func (b *derivedBatcher) SetOnAnalysisPersistFailed(fn func([]string)) {
 	if b == nil {
 		return
 	}
@@ -135,7 +136,19 @@ func (b *derivedBatcher) SetOnAnalysisPersistFailed(fn func()) {
 	b.cacheMu.Unlock()
 }
 
-func (b *derivedBatcher) notifyAnalysisPersistFailed() {
+// SetOnProjectPersistFailed registers an optional callback (typically
+// parser.Worker.RequeueProjectIdentity) invoked with the unpersisted audit IDs
+// whenever an asynchronous project-identity batch and its per-row fallback fail.
+func (b *derivedBatcher) SetOnProjectPersistFailed(fn func([]string)) {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.onProjectPersistFailed = fn
+	b.cacheMu.Unlock()
+}
+
+func (b *derivedBatcher) notifyAnalysisPersistFailed(auditIDs []string) {
 	if b == nil {
 		return
 	}
@@ -143,9 +156,21 @@ func (b *derivedBatcher) notifyAnalysisPersistFailed() {
 	b.analysisFailEpoch++
 	fn := b.onAnalysisPersistFailed
 	if fn != nil {
-		fn()
+		fn(auditIDs)
 	}
 	b.cacheMu.Unlock()
+}
+
+func (b *derivedBatcher) notifyProjectPersistFailed(auditIDs []string) {
+	if b == nil || len(auditIDs) == 0 {
+		return
+	}
+	b.cacheMu.RLock()
+	fn := b.onProjectPersistFailed
+	b.cacheMu.RUnlock()
+	if fn != nil {
+		fn(auditIDs)
+	}
 }
 
 // wrapLinkCache returns a LinkCache view synchronized with asynchronous
@@ -293,11 +318,12 @@ func (b *derivedBatcher) flushAnalysisBatch(rows []storage.AnalysisRow) {
 	}
 	// Fall back to per-row persistence so one bad row cannot discard the rest
 	// of the batch. Any unpersisted row must invalidate the in-memory insights
-	// link cache immediately so subsequent turns do not omit unpersisted detail
-	// objects or chain onto unpersisted roots.
+	// link cache immediately and re-register with the backfill worker so
+	// subsequent turns do not omit unpersisted detail objects or strand the
+	// audit behind the backfill watermark.
 	for _, row := range rows {
 		if err := b.analysisSingle(ctx, row); err != nil {
-			b.notifyAnalysisPersistFailed()
+			b.notifyAnalysisPersistFailed([]string{row.AuditID})
 			b.logger.Warn("insights batch save failed",
 				"audit_id", row.AuditID,
 				"error_code", "analysis_batch_save_failed",
@@ -336,14 +362,19 @@ func (b *derivedBatcher) flushProjectBatch(rows []storage.ProjectIdentityRow) {
 	if err := b.projectBatch(ctx, rows); err == nil {
 		return
 	}
+	var failedIDs []string
 	for _, row := range rows {
 		if err := b.projectSingle(ctx, row); err != nil {
+			failedIDs = append(failedIDs, row.AuditID)
 			b.logger.Warn("project identity batch save failed",
 				"audit_id", row.AuditID,
 				"error_code", "project_identity_batch_save_failed",
 				"storage_error", storage.ErrorClass(err),
 			)
 		}
+	}
+	if len(failedIDs) > 0 {
+		b.notifyProjectPersistFailed(failedIDs)
 	}
 }
 

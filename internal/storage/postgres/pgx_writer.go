@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -744,27 +743,14 @@ func (store *Store) applySQLBatchCacheEffects(batch []writeRequest, results []er
 			}
 			if store.caches != nil && parsed.Turn != nil {
 				store.caches.turns.Invalidate()
-				var cMetas []cachedContentMeta
-				var bMetas []cachedBinaryMeta
-				for _, obj := range parsed.Turn.Objects {
-					// Never cache ResponseEnvelopeHash here: persistTurnV3SQL
-					// inlines small response envelopes into turns.response_envelope_enc
-					// without inserting them into content_objects. Caching it
-					// would cause a false Reused=true hit on a later audit.
-					if bytes.Equal(obj.Hash, parsed.Turn.ResponseEnvelopeHash) {
-						continue
-					}
-					if len(obj.DataEnc) > 0 {
-						cMetas = append(cMetas, cachedContentFromPrepared(obj))
-					}
-				}
-				for _, bin := range parsed.Turn.Binaries {
-					if len(bin.DataEnc) > 0 {
-						bMetas = append(bMetas, cachedBinaryFromPrepared(bin))
-					}
-				}
-				store.caches.objects.PutContents(cMetas)
-				store.caches.objects.PutBinaries(bMetas)
+				// Do NOT cache prepared obj.DataEnc / bin.DataEnc digests here:
+				// insertContentObjects / insertBinaryObjects preserve the first
+				// persisted ciphertext via ON CONFLICT DO NOTHING, so a parallel
+				// or duplicate SaveParsedAudit carries a different random AES-GCM
+				// nonce whose DataDigest does not match PG's stored data_enc.
+				// Marking objectsMayExistInDB=true leaves any already-cached true
+				// digest intact and forces subsequent native commits to load the
+				// persisted sha256(data_enc) from PG before signing and caching.
 				store.objectsMayExistInDB.Store(true)
 			}
 		case writeSaveAnalysis:

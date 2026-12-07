@@ -298,7 +298,12 @@ func installInsights(worker *parser.Worker, store runtimeStore, batcher *derived
 	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
 	var effectiveCache insights.LinkCache = linkCache
 	if batcher != nil {
-		batcher.SetOnAnalysisPersistFailed(linkCache.InvalidateAll)
+		batcher.SetOnAnalysisPersistFailed(func(auditIDs []string) {
+			linkCache.InvalidateAll()
+			for _, id := range auditIDs {
+				worker.RequeueAnalysis(id)
+			}
+		})
 		effectiveCache = batcher.wrapLinkCache(linkCache)
 	}
 	runner.SetLinkCache(effectiveCache)
@@ -362,17 +367,23 @@ func installInlineFinalizer(manager *audit.Manager, store runtimeStore, cipher s
 				charged := parser.AnalyzedPayloadBytes(input, result)
 				if !manager.ReserveMemory(charged) {
 					// Under global memory budget pressure, drop plaintext
-					// immediately and let the asynchronous backfill recover
-					// insights/project identity from storage.
+					// immediately and register the audit with the backfill
+					// worker so it is never stranded behind a covered
+					// watermark.
 					clear(input.Request.Data)
 					clear(input.Response.Data)
+					worker.RequeueAnalysis(meta.AuditID)
+					worker.RequeueProjectIdentity(meta.AuditID)
 					return
 				}
-				worker.SubmitAnalyzedWithRelease(auditRecord, &meta, input, result, savedStatus, func() {
+				if !worker.SubmitAnalyzedWithRelease(auditRecord, &meta, input, result, savedStatus, func() {
 					clear(input.Request.Data)
 					clear(input.Response.Data)
 					manager.ReleaseMemory(charged)
-				})
+				}) {
+					worker.RequeueAnalysis(meta.AuditID)
+					worker.RequeueProjectIdentity(meta.AuditID)
+				}
 			},
 		}
 	})

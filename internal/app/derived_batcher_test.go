@@ -596,7 +596,14 @@ func TestDerivedBatcherInvalidatesLinkCacheOnAsyncPersistFailure(t *testing.T) {
 	defer batcher.Close()
 
 	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
-	batcher.SetOnAnalysisPersistFailed(linkCache.InvalidateAll)
+	var failedAnalysisIDs []string
+	var failedMu sync.Mutex
+	batcher.SetOnAnalysisPersistFailed(func(ids []string) {
+		linkCache.InvalidateAll()
+		failedMu.Lock()
+		failedAnalysisIDs = append(failedAnalysisIDs, ids...)
+		failedMu.Unlock()
+	})
 	wrappedCache := batcher.wrapLinkCache(linkCache)
 
 	runner, err := insights.NewRunner(wrapAnalysisStore(store, batcher), cipher, insights.DefaultVocabulary(), fp)
@@ -641,13 +648,20 @@ func TestDerivedBatcherInvalidatesLinkCacheOnAsyncPersistFailure(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Verify Turn 1 was NOT persisted.
+	// Verify Turn 1 was NOT persisted and its AuditID was propagated to the
+	// failure callback.
 	store.mu.Lock()
 	if len(store.rows) != 0 || len(store.objects) != 0 {
 		store.mu.Unlock()
 		t.Fatalf("expected 0 persisted rows/objects after failure, got rows=%d objects=%d", len(store.rows), len(store.objects))
 	}
 	store.mu.Unlock()
+	failedMu.Lock()
+	gotFailedIDs := append([]string(nil), failedAnalysisIDs...)
+	failedMu.Unlock()
+	if len(gotFailedIDs) == 0 || gotFailedIDs[0] != "turn-1" {
+		t.Fatalf("expected failed callback to receive [turn-1], got %v", gotFailedIDs)
+	}
 
 	// Storage recovers: Turn 2 builds on Turn 1's transcript. Because Turn 1's
 	// async failure invalidated linkCache, Turn 2 must emit all required detail
@@ -723,4 +737,376 @@ func TestDerivedBatcherInvalidatesLinkCacheOnAsyncPersistFailure(t *testing.T) {
 	if _, ok := linkCache.GetAgentRootFPR(apiKeyFPR, bytes.Repeat([]byte{0x11}, 32)); ok {
 		t.Fatal("epoch guard failed: stale agent root re-poisoned linkCache after async failure")
 	}
+}
+
+type backfillRecoveryStore struct {
+	*fakeInlineV3Store
+	mu             sync.Mutex
+	horizonNS      int64
+	audits         map[string]storage.ParserAudit
+	reconstructions map[string]parser.Reconstruction
+	analysisSaved  map[string]storage.AnalysisRow
+	projectSaved   map[string]storage.ProjectIdentityRow
+	failAnalysis   atomic.Bool
+	failProject    atomic.Bool
+	horizonCalled  atomic.Int32
+}
+
+func newBackfillRecoveryStore(horizonNS int64) *backfillRecoveryStore {
+	return &backfillRecoveryStore{
+		fakeInlineV3Store: &fakeInlineV3Store{},
+		horizonNS:         horizonNS,
+		audits:            make(map[string]storage.ParserAudit),
+		reconstructions:   make(map[string]parser.Reconstruction),
+		analysisSaved:     make(map[string]storage.AnalysisRow),
+		projectSaved:      make(map[string]storage.ProjectIdentityRow),
+	}
+}
+
+func (s *backfillRecoveryStore) CommitAndFinalizeAudit(ctx context.Context, cf storage.CommitAndFinalize) (storage.AuditFinish, error) {
+	finish, err := s.fakeInlineV3Store.CommitAndFinalizeAudit(ctx, cf)
+	if err != nil {
+		return finish, err
+	}
+	s.mu.Lock()
+	s.audits[cf.Record.AuditID] = storage.ParserAudit{
+		AuditID:       cf.Record.AuditID,
+		Protocol:      cf.Record.Protocol,
+		Path:          cf.Record.Path,
+		ParserName:    cf.Record.ParserName,
+		ForwardStatus: finish.ForwardStatus,
+		CaptureStatus: finish.CaptureStatus,
+		ParseStatus:   finish.ParseStatus,
+	}
+	s.mu.Unlock()
+	return finish, nil
+}
+
+func (s *backfillRecoveryStore) LoadParserAudit(_ context.Context, auditID string) (storage.ParserAudit, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.audits[auditID]
+	if !ok {
+		return storage.ParserAudit{}, errors.New("audit not found")
+	}
+	return a, nil
+}
+
+func (s *backfillRecoveryStore) LoadParserStage(_ context.Context, auditID, stage string) (storage.ParserStage, error) {
+	return storage.ParserStage{
+		Stage: storage.HTTPStage{AuditID: auditID, Stage: stage, State: storage.StageStateComplete},
+		Body: &storage.BodyStream{
+			AuditID:        auditID,
+			Stage:          stage,
+			RetentionState: storage.RetentionMetadata,
+			State:          storage.StageStateComplete,
+			EOFSeen:        true,
+			HashComplete:   true,
+		},
+	}, nil
+}
+
+func (s *backfillRecoveryStore) LoadParserHeaderSource(context.Context, string, []string) (storage.HeaderSource, error) {
+	return storage.HeaderSource{}, nil
+}
+
+func (s *backfillRecoveryStore) ReconstructBodies(_ context.Context, auditID string) (parser.Reconstruction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.reconstructions[auditID]; ok {
+		return rec, nil
+	}
+	// Fallback default valid OpenAI exchange for dynamically generated inline audit IDs.
+	return parser.Reconstruction{
+		Request:  []byte(`{"model":"gpt-example","messages":[{"role":"user","content":"reconstructed-request"}]}`),
+		Response: []byte(`{"id":"chatcmpl-rec","object":"chat.completion","created":1,"model":"gpt-example","choices":[{"index":0,"message":{"role":"assistant","content":"reconstructed-reply"},"finish_reason":"stop"}]}`),
+	}, nil
+}
+
+func (s *backfillRecoveryStore) AnalysisBackfillHorizon(context.Context) (storage.AnalysisBackfillCursor, bool, error) {
+	s.horizonCalled.Add(1)
+	return storage.AnalysisBackfillCursor{StartedAtNS: s.horizonNS, AuditID: "future-horizon"}, true, nil
+}
+
+func (s *backfillRecoveryStore) ListAnalysisBackfillCandidates(context.Context, int, *storage.AnalysisBackfillCursor, int) ([]storage.AnalysisBackfillCandidate, error) {
+	// Return no list candidates so recovery can ONLY happen via explicit RequeueAnalysis.
+	return nil, nil
+}
+
+func (s *backfillRecoveryStore) ProjectBackfillHorizon(context.Context) (storage.ProjectBackfillCursor, bool, error) {
+	return storage.ProjectBackfillCursor{StartedAtNS: s.horizonNS, AuditID: "future-horizon"}, true, nil
+}
+
+func (s *backfillRecoveryStore) ListProjectIdentityBackfillCandidates(context.Context, int, *storage.ProjectBackfillCursor, *storage.ProjectBackfillCursor, int) ([]storage.ProjectBackfillCandidate, error) {
+	// Return no list candidates so recovery can ONLY happen via explicit RequeueProjectIdentity.
+	return nil, nil
+}
+
+func (s *backfillRecoveryStore) SaveAnalysis(_ context.Context, row storage.AnalysisRow) error {
+	if s.failAnalysis.Load() {
+		return errors.New("transient analysis save failure")
+	}
+	s.mu.Lock()
+	s.analysisSaved[row.AuditID] = row
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *backfillRecoveryStore) SaveAnalysisBatch(_ context.Context, rows []storage.AnalysisRow) error {
+	if s.failAnalysis.Load() {
+		return errors.New("transient analysis batch failure")
+	}
+	s.mu.Lock()
+	for _, r := range rows {
+		s.analysisSaved[r.AuditID] = r
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *backfillRecoveryStore) SaveProjectIdentity(_ context.Context, row storage.ProjectIdentityRow) error {
+	if s.failProject.Load() {
+		return errors.New("transient project save failure")
+	}
+	s.mu.Lock()
+	s.projectSaved[row.AuditID] = row
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *backfillRecoveryStore) SaveProjectIdentityBatch(_ context.Context, rows []storage.ProjectIdentityRow) error {
+	if s.failProject.Load() {
+		return errors.New("transient project batch failure")
+	}
+	s.mu.Lock()
+	for _, r := range rows {
+		s.projectSaved[r.AuditID] = r
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *backfillRecoveryStore) LoadProjectIdentity(_ context.Context, auditID string) (storage.ProjectIdentityRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.projectSaved[auditID]; ok {
+		return r, nil
+	}
+	return storage.ProjectIdentityRow{}, errors.New("missing")
+}
+
+type batchingStubAnalyzer struct {
+	batcher *derivedBatcher
+	mu      sync.Mutex
+	entered chan string
+	unblock chan struct{}
+}
+
+func (a *batchingStubAnalyzer) AnalyzeAudit(ctx context.Context, in insights.Input) error {
+	a.mu.Lock()
+	entered, unblock := a.entered, a.unblock
+	a.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- in.AuditID:
+		default:
+		}
+	}
+	if unblock != nil {
+		<-unblock
+	}
+	return a.batcher.enqueueAnalysis(ctx, storage.AnalysisRow{AuditID: in.AuditID, AnalysisVersion: insights.AnalysisVersion})
+}
+
+type batchingStubProjectAnalyzer struct {
+	batcher *derivedBatcher
+}
+
+func (a *batchingStubProjectAnalyzer) AnalyzeAudit(ctx context.Context, in insights.Input) error {
+	return a.Save(ctx, in, true)
+}
+
+func (a *batchingStubProjectAnalyzer) Save(ctx context.Context, in insights.Input, _ bool) error {
+	return a.batcher.enqueueProject(ctx, storage.ProjectIdentityRow{AuditID: in.AuditID, Version: insights.ProjectIdentityVersion})
+}
+
+func (a *batchingStubProjectAnalyzer) Strong(insights.Input) bool { return false }
+
+func TestInlineDropAndAsyncPersistFailureRequeueForBackfill(t *testing.T) {
+	cipher, err := security.NewAESGCM(bytes.Repeat([]byte{0x88}, security.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Place horizon 1 hour ahead of now so initial backfill pass advances BOTH
+	// backfillMark.covered and projectMark.covered ahead of every test audit.
+	futureHorizon := time.Now().Add(time.Hour).UnixNano()
+	store := newBackfillRecoveryStore(futureHorizon)
+
+	batcher := newDerivedBatcher(store, logger)
+	if batcher == nil {
+		t.Fatal("expected non-nil derivedBatcher")
+	}
+	defer batcher.Close()
+
+	worker, err := parser.NewWorker(store, cipher, builtin.All(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubAnalyzer := &batchingStubAnalyzer{batcher: batcher}
+	worker.SetScanInterval(15 * time.Millisecond)
+	worker.SetReconstructor(store)
+	worker.SetAnalyzer(stubAnalyzer)
+	worker.SetProjectAnalyzer(&batchingStubProjectAnalyzer{batcher: batcher})
+
+	batcher.SetOnAnalysisPersistFailed(func(ids []string) {
+		for _, id := range ids {
+			worker.RequeueAnalysis(id)
+		}
+	})
+	batcher.SetOnProjectPersistFailed(func(ids []string) {
+		for _, id := range ids {
+			worker.RequeueProjectIdentity(id)
+		}
+	})
+
+	if err := worker.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+
+	// Wait until the initial backfill tick advances the covered watermarks to futureHorizon.
+	deadline := time.Now().Add(5 * time.Second)
+	for store.horizonCalled.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for initial backfill horizon tick")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	const globalBudget = int64(1 << 20)
+	manager, err := audit.NewManagerWithOptions(store, cipher, nil, audit.ModeAvailable, logger, audit.Options{
+		StageBytes:  globalBudget,
+		GlobalBytes: globalBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installInlineFinalizer(manager, store, cipher, worker, logger)
+
+	waitBothSaved := func(auditID, label string) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			store.mu.Lock()
+			_, hasA := store.analysisSaved[auditID]
+			_, hasP := store.projectSaved[auditID]
+			store.mu.Unlock()
+			if hasA && hasP {
+				return
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("%s: timed out waiting for backfill recovery of %s (analysis=%v project=%v)", label, auditID, hasA, hasP)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// Case 1: Inline drop under memory budget pressure (ReserveMemory fails)
+	// behind the covered watermark -> RequeueAnalysis + RequeueProjectIdentity
+	// recover BOTH rows on the next backfill tick.
+	reqBody := `{"model":"gpt-example","messages":[{"role":"user","content":"` + strings.Repeat("drop-me ", 30) + `"}]}`
+	respBody := `{"id":"chatcmpl-drop","object":"chat.completion","created":1,"model":"gpt-example","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+	userAgent := "agent/" + strings.Repeat("z", 2048)
+	captureNeed := int64(2 * (len(reqBody) + len(respBody)))
+	pressure := globalBudget - (captureNeed + 256)
+	if !manager.ReserveMemory(pressure) {
+		t.Fatalf("failed to reserve pressure %d", pressure)
+	}
+	driveV3Exchange(t, manager, reqBody, respBody, userAgent)
+	manager.ReleaseMemory(pressure)
+
+	store.fakeInlineV3Store.mu.Lock()
+	droppedAuditID := store.fakeInlineV3Store.finalized[0].Record.AuditID
+	store.fakeInlineV3Store.mu.Unlock()
+	waitBothSaved(droppedAuditID, "inline-memory-drop")
+
+	// Case 2: Async derivedBatcher SaveAnalysis + SaveProjectIdentity fail
+	// transiently behind the covered watermark -> failure callbacks re-queue
+	// the audit ID -> after DB recovers, next backfill tick persists BOTH rows.
+	store.failAnalysis.Store(true)
+	store.failProject.Store(true)
+	driveV3Exchange(t, manager, reqBody, respBody, "agent/1.0")
+	store.fakeInlineV3Store.mu.Lock()
+	asyncFailedID := store.fakeInlineV3Store.finalized[1].Record.AuditID
+	store.fakeInlineV3Store.mu.Unlock()
+
+	// Wait for the failed async flush to drain (and trigger requeue callbacks).
+	time.Sleep(60 * time.Millisecond)
+	store.mu.Lock()
+	_, savedADuringOutage := store.analysisSaved[asyncFailedID]
+	_, savedPDuringOutage := store.projectSaved[asyncFailedID]
+	store.mu.Unlock()
+	if savedADuringOutage || savedPDuringOutage {
+		t.Fatalf("expected neither row persisted during outage, got analysis=%v project=%v", savedADuringOutage, savedPDuringOutage)
+	}
+
+	// Storage recovers: backfill must recover BOTH analysis and project identity!
+	store.failAnalysis.Store(false)
+	store.failProject.Store(false)
+	waitBothSaved(asyncFailedID, "async-batch-persist-failure")
+
+	// Case 3: Inline drop on queue full (SubmitAnalyzedWithRelease returns
+	// false) behind the covered watermark -> releases memory AND re-queues for
+	// backfill, recovering BOTH analysis and project identity once queue drains.
+	entered := make(chan string, 1)
+	unblock := make(chan struct{})
+	stubAnalyzer.mu.Lock()
+	stubAnalyzer.entered = entered
+	stubAnalyzer.unblock = unblock
+	stubAnalyzer.mu.Unlock()
+	defer func() {
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+	}()
+
+	dummyInput := parser.Input{
+		AuditID: "blocker",
+		Request: parser.BodySource{Present: true, Complete: true, Data: []byte(`{"model":"m"}`)},
+	}
+	dummyResult := parser.Result{Status: parser.StatusOK}
+	if !worker.SubmitAnalyzed(storage.ParserAudit{AuditID: "blocker", Protocol: "openai", ParserName: "openai.chat_completions"}, dummyInput, dummyResult, parser.StatusOK) {
+		t.Fatal("failed to submit blocker analyzed item")
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for blocker to enter analyzer")
+	}
+	for i := 0; i < parser.FinalizeQueueCapacity; i++ {
+		id := "filler-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
+		if !worker.SubmitAnalyzed(storage.ParserAudit{AuditID: id, Protocol: "openai", ParserName: "openai.chat_completions"}, dummyInput, dummyResult, parser.StatusOK) {
+			t.Fatalf("failed to fill queue slot %d", i)
+		}
+	}
+
+	driveV3Exchange(t, manager, reqBody, respBody, "agent/1.0")
+	if got := manager.MemoryInUse(); got != 0 {
+		t.Fatalf("expected MemoryInUse == 0 after queue-full inline drop, got %d", got)
+	}
+	store.fakeInlineV3Store.mu.Lock()
+	queueFullID := store.fakeInlineV3Store.finalized[2].Record.AuditID
+	store.fakeInlineV3Store.mu.Unlock()
+
+	stubAnalyzer.mu.Lock()
+	stubAnalyzer.entered = nil
+	stubAnalyzer.unblock = nil
+	stubAnalyzer.mu.Unlock()
+	close(unblock)
+
+	waitBothSaved(queueFullID, "inline-queue-full-drop")
 }
