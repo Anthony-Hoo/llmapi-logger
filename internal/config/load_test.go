@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -136,11 +137,33 @@ func TestExampleConfigsLoad(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load(%q) error = %v", path, err)
 			}
-			if len(cfg.Routes) != 7 {
-				t.Fatalf("len(Routes) = %d, want 7", len(cfg.Routes))
+			var got []exampleRoute
+			for _, route := range cfg.Routes {
+				got = append(got, exampleRoute{route.ID, route.Method, route.Path, route.Match, route.Parser})
+			}
+			if !slices.Equal(got, exampleRoutes) {
+				t.Fatalf("%s routes = %+v\nwant %+v\nThe example routes are the default audit whitelist: a new or changed audited path must update both example configs, the parser registry (internal/parser/builtin) and exampleRoutes in this test together.", name, got, exampleRoutes)
 			}
 		})
 	}
+}
+
+// exampleRoute is the part of a route that decides which requests are audited
+// and how they are parsed.
+type exampleRoute struct {
+	ID, Method, Path, Match, Parser string
+}
+
+// exampleRoutes is the default audit whitelist that both example configs ship,
+// in order.
+var exampleRoutes = []exampleRoute{
+	{"openai-chat-completions", "POST", "/v1/chat/completions", "exact", "openai.chat_completions"},
+	{"openai-completions", "POST", "/v1/completions", "exact", "openai.completions"},
+	{"openai-responses", "POST", "/v1/responses", "exact", "openai.responses"},
+	{"openai-responses-compact", "POST", "/v1/responses/compact", "exact", "openai.responses_compact"},
+	{"anthropic-messages", "POST", "/v1/messages", "exact", "anthropic.messages"},
+	{"gemini-generate-content", "POST", "/v1beta/models/{model}:generateContent", "template", "gemini.generate_content"},
+	{"gemini-stream-generate-content", "POST", "/v1beta/models/{model}:streamGenerateContent", "template", "gemini.stream_generate_content"},
 }
 
 // withLocalStagingDir copies a configuration file with its audit.staging.dir
