@@ -34,7 +34,8 @@ import (
 //     go test ./internal/archivecli -run TestWriteFrozenFixture -count=1
 //     (frozen_write_test.go; it refuses a directory that exists);
 //  2. add frozenExpectations["N"] with the digests the generator logs and the
-//     raw body digests;
+//     raw body digests, and the SHA-256 of every file it wrote
+//     (TestFrozenFixtureFilesUnchanged);
 //  3. commit the files as written; .gitattributes keeps them byte-exact.
 //
 // The reader of version N must keep reading v1 and every other directory
@@ -55,6 +56,9 @@ type frozenExpectation struct {
 	digests map[string]string
 	// raw are the SHA-256 of exported raw bodies by "audit_id/kind".
 	raw map[string]string
+	// files are the SHA-256 of every file in the fixture directory, of the
+	// raw bytes as committed, by slash-separated path relative to it.
+	files map[string]string
 }
 
 var frozenExpectations = map[string]frozenExpectation{
@@ -69,6 +73,16 @@ var frozenExpectations = map[string]frozenExpectation{
 		raw: map[string]string{
 			"frozen-a1/raw-request":    "7b0262a9927663a73d749cb3b7b6c736dcddaae8e005d0ed5bf50244058ec8e3",
 			"frozen-loose/raw-request": "ccdbc666e7e0f13af8df08856db4682de8ddb436ca2a08f55b4935dfd3e95be0",
+		},
+		files: map[string]string{
+			"gaps/gaps-7-7-0f1e2d3c.jsonl.gz":      "314cc85cd4dc4c595987455ad3719ff78950cd71c931af98b8a0c979279be5e3",
+			"gaps/gaps-7-7-0f1e2d3c.manifest.json": "1009db741a8ded101e1d489a8df9fba3d9ac1b989a27b4fd738759da30bcccc3",
+			"sessions/2025/11/20251128T032000Z_20251128T032101Z_conv_frozen-0f1e2d3c_s0001.jsonl.gz.enc":         "286e2d3878d4972e560145531fea88ff87f551d64e416b75eb736412de279247",
+			"sessions/2025/11/20251128T032000Z_20251128T032101Z_conv_frozen-0f1e2d3c_s0001.manifest.json":        "0a3753096e51504b391042eed68d139251dd625fd079ace321b6dab11afca2be",
+			"sessions/2025/11/20251128T032000Z_20251128T032101Z_conv_frozen-0f1e2d3c_s0001.objects.jsonl.gz.enc": "43a4d8aa5c90310891497dea14442a8cbe3ef2dc7288574da16aab3592dfe6be",
+			"sessions/2025/11/20251128T032200Z_20251128T032401Z_bucket-openai-0f1e2d3c_s0001.jsonl.gz":           "8ef02605532eb3d4b3f3c2f999eb28ba445bc4653e97b8fb0b9d9bb34c11a57d",
+			"sessions/2025/11/20251128T032200Z_20251128T032401Z_bucket-openai-0f1e2d3c_s0001.manifest.json":      "a47bd43c75e03929a0020cdf0fdc3434b62f048cc833c517ae90b8fc119b8e0a",
+			"sessions/2025/11/20251128T032200Z_20251128T032401Z_bucket-openai-0f1e2d3c_s0001.objects.jsonl.gz":   "3d9102ea17fa5c6332fb7dc248bedc6aa580aafd3fbaa5df65ef875b0f69d7ef",
 		},
 	},
 }
@@ -108,6 +122,63 @@ func TestFrozenFixturesRead(t *testing.T) {
 	}
 	if versions != len(frozenExpectations) || frozenExpectations[archive.FormatVersion].digests == nil {
 		t.Fatalf("%d fixtures for %d expectations; the version this build writes (%s) needs one", versions, len(frozenExpectations), archive.FormatVersion)
+	}
+}
+
+// TestFrozenFixtureFilesUnchanged pins the bytes of every committed file under
+// testdata/frozen/v<N>/. A frozen fixture is the evidence that this build still
+// reads what the published writer of version N produced; a regenerated or
+// edited fixture only proves the current writer agrees with the current
+// reader, and the record digests above can be "fixed" in the same change. A
+// file hash that changes is a visible line in the diff that a reviewer must
+// reject. The fixtures are checked out with -text (.gitattributes), so the
+// bytes are the same on every platform.
+func TestFrozenFixtureFilesUnchanged(t *testing.T) {
+	entries, err := os.ReadDir(frozenRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		version, _ := strings.CutPrefix(entry.Name(), "v")
+		want := frozenExpectations[version].files
+		if !entry.IsDir() || len(want) == 0 {
+			t.Errorf("%s has no pinned file hashes: when adding the fixture of a published format version, pin the SHA-256 of each of its files in frozenExpectations[%q].files", "internal/archive/testdata/frozen/"+entry.Name(), version)
+			continue
+		}
+		dir := filepath.Join(frozenRoot, entry.Name())
+		repoDir := "internal/archive/testdata/frozen/" + entry.Name()
+		got := map[string]string{}
+		err := filepath.WalkDir(dir, func(path string, file fs.DirEntry, err error) error {
+			if err != nil || file.IsDir() {
+				return err
+			}
+			relative, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(data)
+			got[filepath.ToSlash(relative)] = hex.EncodeToString(sum[:])
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, digest := range got {
+			if wantDigest, ok := want[name]; !ok {
+				t.Errorf("%s/%s is not a pinned file of the frozen fixture: frozen fixtures are never regenerated or extended; remove the file (the data of a new format version goes in a new v<N> directory)", repoDir, name)
+			} else if digest != wantDigest {
+				t.Errorf("%s/%s has SHA-256 %s, pinned %s: frozen fixtures are never regenerated or edited, or the test stops proving that published archives stay readable; restore the committed file (git checkout -- %s) and change the reader instead", repoDir, name, digest, wantDigest, repoDir)
+			}
+		}
+		for name := range want {
+			if _, ok := got[name]; !ok {
+				t.Errorf("%s/%s is missing: frozen fixtures are never regenerated or edited, or the test stops proving that published archives stay readable; restore the committed file (git checkout -- %s)", repoDir, name, repoDir)
+			}
+		}
 	}
 }
 
