@@ -319,8 +319,15 @@ func installInsights(worker *parser.Worker, store runtimeStore, batcher *derived
 // parse+normalize+verify into the audit manager so normal completed requests
 // commit a verified turn directly without writing raw body chunks to storage.
 func installInlineFinalizer(manager *audit.Manager, store runtimeStore, cipher security.Cipher, worker *parser.Worker, logger *slog.Logger) {
+	installInlineFinalizerWithTimeout(manager, store, cipher, worker, logger, parser.DefaultInlineTimeout)
+}
+
+func installInlineFinalizerWithTimeout(manager *audit.Manager, store runtimeStore, cipher security.Cipher, worker *parser.Worker, logger *slog.Logger, inlineTimeout time.Duration) {
 	if manager == nil || store == nil || cipher == nil || worker == nil {
 		return
+	}
+	if inlineTimeout <= 0 {
+		inlineTimeout = parser.DefaultInlineTimeout
 	}
 	registry := builtin.Registry()
 	metaStore, _ := store.(parser.ObjectMetaStore)
@@ -328,24 +335,30 @@ func installInlineFinalizer(manager *audit.Manager, store runtimeStore, cipher s
 		LookupAuditObjects(context.Context, [][]byte, [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error)
 	})
 	manager.SetInlineFinalizer(func(ctx context.Context, auditRecord storage.ParserAudit, evidence *handover.Evidence) audit.InlineResult {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		inlineCtx, cancel := context.WithTimeout(ctx, inlineTimeout)
+		defer cancel()
 		var metaLookup auditmodel.ObjectMetaLookup
 		if metaStore != nil {
 			metaLookup = func(contentHashes, binaryHashes [][]byte) (map[string]auditmodel.StoredContentMeta, map[string]auditmodel.StoredBinaryMeta, error) {
-				return metaStore.LookupAuditObjectMeta(ctx, contentHashes, binaryHashes)
+				return metaStore.LookupAuditObjectMeta(inlineCtx, contentHashes, binaryHashes)
 			}
 		}
 		var fallbackLookup auditmodel.ObjectLookup
 		if objStore != nil {
 			fallbackLookup = func(contentHashes, binaryHashes [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error) {
-				return objStore.LookupAuditObjects(ctx, contentHashes, binaryHashes)
+				return objStore.LookupAuditObjects(inlineCtx, contentHashes, binaryHashes)
 			}
 		}
-		outcome := parser.InlineParseAndNormalize(ctx, auditRecord, evidence, parser.InlineOptions{
+		outcome := parser.InlineParseAndNormalize(inlineCtx, auditRecord, evidence, parser.InlineOptions{
 			Registry:        registry,
 			Cipher:          cipher,
 			HeaderAllowlist: worker.HeaderAllowlist(),
 			MetaLookup:      metaLookup,
 			FallbackLookup:  fallbackLookup,
+			Timeout:         inlineTimeout,
 			Logger:          logger,
 		})
 		if outcome.Fallback {

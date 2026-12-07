@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"llmapi-logger/internal/audit"
+	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/insights"
 	"llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/builtin"
@@ -1198,4 +1199,136 @@ func TestDedupeAnalysisBatchMergesDetailObjectsInOrder(t *testing.T) {
 			t.Fatalf("expected %s to be persisted in analysis_detail_objects", name)
 		}
 	}
+}
+
+type blockingFallbackLookupStore struct {
+	*fakeInlineV3Store
+	lookupCalls atomic.Int32
+	commitCalls atomic.Int32
+	hadDeadline atomic.Bool
+	sawCanceled atomic.Bool
+}
+
+func (s *blockingFallbackLookupStore) CommitAudit(ctx context.Context, commit storage.AuditCommit) (storage.AuditFinish, error) {
+	s.commitCalls.Add(1)
+	return s.fakeInlineV3Store.CommitAudit(ctx, commit)
+}
+
+func (s *blockingFallbackLookupStore) LookupAuditObjects(ctx context.Context, _, _ [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error) {
+	s.lookupCalls.Add(1)
+	if _, ok := ctx.Deadline(); ok {
+		s.hadDeadline.Store(true)
+	}
+	<-ctx.Done()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		s.sawCanceled.Store(true)
+	}
+	return nil, nil, ctx.Err()
+}
+
+type blockingMetaLookupStore struct {
+	*blockingFallbackLookupStore
+	metaCalls       atomic.Int32
+	metaHadDeadline atomic.Bool
+	metaSawCanceled atomic.Bool
+}
+
+func (s *blockingMetaLookupStore) LookupAuditObjectMeta(ctx context.Context, _, _ [][]byte) (map[string]auditmodel.StoredContentMeta, map[string]auditmodel.StoredBinaryMeta, error) {
+	s.metaCalls.Add(1)
+	if _, ok := ctx.Deadline(); ok {
+		s.metaHadDeadline.Store(true)
+	}
+	<-ctx.Done()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		s.metaSawCanceled.Store(true)
+	}
+	return nil, nil, ctx.Err()
+}
+
+func TestInlineFinalizerCancelsObjectLookupsAtInlineDeadline(t *testing.T) {
+	cipher, err := security.NewAESGCM(bytes.Repeat([]byte{0x99}, security.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reqBody := `{"model":"gpt-example","messages":[{"role":"user","content":"deadline-test"}]}`
+	respBody := `{"id":"chatcmpl-dl","object":"chat.completion","created":1,"model":"gpt-example","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+
+	t.Run("fallback_lookup", func(t *testing.T) {
+		store := &blockingFallbackLookupStore{fakeInlineV3Store: &fakeInlineV3Store{}}
+		manager, err := audit.NewManagerWithOptions(store, cipher, nil, audit.ModeAvailable, logger, audit.Options{
+			StageBytes:  1 << 20,
+			GlobalBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker, err := parser.NewWorker(store, cipher, builtin.All(), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer worker.Close()
+
+		installInlineFinalizerWithTimeout(manager, store, cipher, worker, logger, 40*time.Millisecond)
+
+		start := time.Now()
+		driveV3Exchange(t, manager, reqBody, respBody, "agent/1.0")
+		elapsed := time.Since(start)
+
+		if store.lookupCalls.Load() == 0 {
+			t.Fatal("expected LookupAuditObjects to be invoked")
+		}
+		if !store.hadDeadline.Load() || !store.sawCanceled.Load() {
+			t.Fatalf("expected LookupAuditObjects context to carry and hit inline deadline (hadDeadline=%v sawCanceled=%v)", store.hadDeadline.Load(), store.sawCanceled.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Session.Finish stalled for %v despite 40ms inline deadline", elapsed)
+		}
+		store.fakeInlineV3Store.mu.Lock()
+		finalized := len(store.fakeInlineV3Store.finalized)
+		store.fakeInlineV3Store.mu.Unlock()
+		if finalized != 0 || store.commitCalls.Load() != 1 {
+			t.Fatalf("expected clean fallback to CommitAudit (finalized=%d commitCalls=%d)", finalized, store.commitCalls.Load())
+		}
+	})
+
+	t.Run("meta_lookup", func(t *testing.T) {
+		store := &blockingMetaLookupStore{
+			blockingFallbackLookupStore: &blockingFallbackLookupStore{fakeInlineV3Store: &fakeInlineV3Store{}},
+		}
+		manager, err := audit.NewManagerWithOptions(store, cipher, nil, audit.ModeAvailable, logger, audit.Options{
+			StageBytes:  1 << 20,
+			GlobalBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker, err := parser.NewWorker(store, cipher, builtin.All(), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer worker.Close()
+
+		installInlineFinalizerWithTimeout(manager, store, cipher, worker, logger, 40*time.Millisecond)
+
+		start := time.Now()
+		driveV3Exchange(t, manager, reqBody, respBody, "agent/1.0")
+		elapsed := time.Since(start)
+
+		if store.metaCalls.Load() == 0 {
+			t.Fatal("expected LookupAuditObjectMeta to be invoked")
+		}
+		if !store.metaHadDeadline.Load() || !store.metaSawCanceled.Load() {
+			t.Fatalf("expected LookupAuditObjectMeta context to carry and hit inline deadline (hadDeadline=%v sawCanceled=%v)", store.metaHadDeadline.Load(), store.metaSawCanceled.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Session.Finish stalled for %v despite 40ms inline deadline", elapsed)
+		}
+		store.fakeInlineV3Store.mu.Lock()
+		finalized := len(store.fakeInlineV3Store.finalized)
+		store.fakeInlineV3Store.mu.Unlock()
+		if finalized != 0 || store.commitCalls.Load() != 1 {
+			t.Fatalf("expected clean fallback to CommitAudit (finalized=%d commitCalls=%d)", finalized, store.commitCalls.Load())
+		}
+	})
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -2091,11 +2090,171 @@ func loadCandidateListPgx(ctx context.Context, tx pgx.Tx, query, protocol string
 	return hydrateTurnEntriesBatchPgx(ctx, tx, protocol, raw)
 }
 
+type hydratedAncNode struct {
+	turnID     string
+	parentID   *string
+	parentBase string
+	reqCount   int
+	reqSeqHash []byte
+	refsBin    []byte
+}
+
+type hydratedTurnState struct {
+	reqRefs    []auditmodel.ObjectRef
+	respRefs   []auditmodel.ObjectRef
+	chainDepth int
+	chainRows  int
+}
+
+// reconstructHydratedDAG reconstructs all requested seed turns in topological
+// root-to-leaf DFS order, releasing each non-seed ancestor's reconstructed
+// RequestRefs/ResponseRefs from memo as soon as its last loaded child finishes
+// ApplyDelta. This bounds peak live histories to O(active frontier + seeds)
+// instead of O(total ancestors).
+func reconstructHydratedDAG(
+	nodes map[string]hydratedAncNode,
+	seedSet map[string]struct{},
+	legacyOps map[string][]auditmodel.ContextOp,
+	legacyResp map[string][]auditmodel.ObjectRef,
+) (map[string]hydratedTurnState, int, error) {
+	// 1. Validate reachability & acyclicity from seeds and build the pruned
+	//    root-to-leaf forest with exact remainingChildren refcounts.
+	state := make(map[string]uint8, len(nodes)) // 0=unseen, 1=visiting, 2=done
+	children := make(map[string][]string, len(nodes))
+	remainingChildren := make(map[string]int, len(nodes))
+	var roots []string
+	var path []string
+
+	for seedID := range seedSet {
+		if state[seedID] == 2 {
+			continue
+		}
+		path = path[:0]
+		cur := seedID
+		for cur != "" {
+			if state[cur] == 2 {
+				break
+			}
+			if state[cur] == 1 {
+				return nil, 0, localWriteError("postgres writer: cycle in turn parent chain")
+			}
+			node, ok := nodes[cur]
+			if !ok {
+				return nil, 0, pgx.ErrNoRows
+			}
+			state[cur] = 1
+			path = append(path, cur)
+			if len(path) > maxAncestorHeaders {
+				return nil, 0, localWriteError("postgres writer: ancestor header limit exceeded")
+			}
+			if node.parentID == nil {
+				break
+			}
+			cur = *node.parentID
+		}
+		for _, id := range path {
+			state[id] = 2
+			node := nodes[id]
+			if node.parentID == nil {
+				roots = append(roots, id)
+			} else {
+				pid := *node.parentID
+				children[pid] = append(children[pid], id)
+				remainingChildren[pid]++
+			}
+		}
+	}
+
+	// 2. Iterative LIFO DFS from roots: each distinct ancestor is decoded and
+	//    applied once, and non-seed ancestors are evicted from memo as soon as
+	//    their last child is reconstructed.
+	memo := make(map[string]hydratedTurnState, len(seedSet)+4)
+	peakMemo := 0
+	stack := make([]string, 0, len(roots)+16)
+	stack = append(stack, roots...)
+
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		node := nodes[id]
+		var ops []auditmodel.ContextOp
+		var nodeResp []auditmodel.ObjectRef
+		if len(node.refsBin) > 0 {
+			var err error
+			ops, nodeResp, err = auditmodel.DecodeTurnRefsWithLimit(node.refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+			if err != nil {
+				return nil, peakMemo, err
+			}
+		} else {
+			ops = legacyOps[id]
+			nodeResp = legacyResp[id]
+		}
+		// Release raw delta bytes once decoded.
+		node.refsBin = nil
+		nodes[id] = node
+		delete(legacyOps, id)
+		delete(legacyResp, id)
+
+		var base []auditmodel.ObjectRef
+		parentDepth := 0
+		parentRows := 0
+		if node.parentID != nil {
+			pid := *node.parentID
+			pm := memo[pid]
+			parentDepth = pm.chainDepth
+			parentRows = pm.chainRows
+			switch node.parentBase {
+			case "request":
+				base = pm.reqRefs
+			case "post_turn":
+				base = append(cloneObjectRefs(pm.reqRefs), pm.respRefs...)
+				parentRows += len(pm.respRefs)
+			}
+		}
+		depth := parentDepth + 1
+		if depth > maxAncestorHeaders {
+			return nil, peakMemo, localWriteError("postgres writer: ancestor header limit exceeded")
+		}
+		reqRefs, err := auditmodel.ApplyDelta(base, ops)
+		if err != nil {
+			return nil, peakMemo, err
+		}
+		memo[id] = hydratedTurnState{
+			reqRefs:    reqRefs,
+			respRefs:   nodeResp,
+			chainDepth: depth,
+			chainRows:  parentRows + len(ops),
+		}
+		if len(memo) > peakMemo {
+			peakMemo = len(memo)
+		}
+
+		// Evict parent from memo as soon as all of its loaded children have consumed it.
+		if node.parentID != nil {
+			pid := *node.parentID
+			remainingChildren[pid]--
+			if remainingChildren[pid] == 0 {
+				if _, isSeed := seedSet[pid]; !isSeed {
+					delete(memo, pid)
+				}
+			}
+		}
+
+		if kids := children[id]; len(kids) > 0 {
+			stack = append(stack, kids...)
+			delete(children, id)
+		}
+	}
+
+	return memo, peakMemo, nil
+}
+
 // hydrateTurnEntriesBatchPgx hydrates up to parentCandidateLimit seed turns in
 // 2 SQL queries (1 recursive CTE for all distinct ancestors + 1 batched child
 // stats query, plus at most 2 batched legacy queries ONLY if any ancestor has
 // refs_bin IS NULL) and reconstructs RequestRefs/ResponseRefs once per distinct
-// ancestor via a shared memo.
+// ancestor while evicting non-seed intermediates as soon as their children finish.
 func hydrateTurnEntriesBatchPgx(ctx context.Context, tx pgx.Tx, protocol string, seeds []rawTurnCandidate) ([]*turnParentEntry, error) {
 	if len(seeds) == 0 {
 		return nil, nil
@@ -2105,15 +2264,6 @@ func hydrateTurnEntriesBatchPgx(ctx context.Context, tx pgx.Tx, protocol string,
 	for i, s := range seeds {
 		seedIDs[i] = s.turnID
 		seedSet[s.turnID] = struct{}{}
-	}
-
-	type ancNode struct {
-		turnID     string
-		parentID   *string
-		parentBase string
-		reqCount   int
-		reqSeqHash []byte
-		refsBin    []byte
 	}
 
 	// 1. Single recursive CTE fetching all distinct ancestors across all seeds.
@@ -2134,11 +2284,11 @@ FROM anc`, seedIDs)
 	if err != nil {
 		return nil, err
 	}
-	nodes := make(map[string]ancNode, len(seeds)*2)
+	nodes := make(map[string]hydratedAncNode, len(seeds)*2)
 	var legacyOpIDs []string
 	legacyPostTurnParents := make(map[string]struct{})
 	for aRows.Next() {
-		var n ancNode
+		var n hydratedAncNode
 		if err := aRows.Scan(&n.turnID, &n.parentID, &n.parentBase, &n.reqCount, &n.reqSeqHash, &n.refsBin); err != nil {
 			aRows.Close()
 			return nil, err
@@ -2221,96 +2371,18 @@ WHERE parent_turn_id = ANY($1::text[])`, seedIDs)
 		}
 	}
 
-	// 4. Shared-memo iterative reconstruction: each distinct ancestor is decoded
-	//    and applied ONCE across all 32 candidates.
-	type memoState struct {
-		reqRefs    []auditmodel.ObjectRef
-		respRefs   []auditmodel.ObjectRef
-		chainDepth int
-		chainRows  int
-	}
-	memo := make(map[string]memoState, len(nodes))
-	reconstruct := func(turnID string) (memoState, error) {
-		if st, ok := memo[turnID]; ok {
-			return st, nil
-		}
-		var suffix []ancNode
-		visited := make(map[string]struct{}, 8)
-		cur := turnID
-		baseDepth := 0
-		for cur != "" {
-			if st, ok := memo[cur]; ok {
-				baseDepth = st.chainDepth
-				break
-			}
-			if _, seen := visited[cur]; seen {
-				return memoState{}, localWriteError("postgres writer: cycle in turn parent chain")
-			}
-			visited[cur] = struct{}{}
-			if len(suffix) >= maxAncestorHeaders {
-				return memoState{}, localWriteError("postgres writer: ancestor header limit exceeded")
-			}
-			node, ok := nodes[cur]
-			if !ok {
-				return memoState{}, pgx.ErrNoRows
-			}
-			suffix = append(suffix, node)
-			if node.parentID == nil {
-				break
-			}
-			cur = *node.parentID
-		}
-		if baseDepth+len(suffix) > maxAncestorHeaders {
-			return memoState{}, localWriteError("postgres writer: ancestor header limit exceeded")
-		}
-		slices.Reverse(suffix)
-		for _, node := range suffix {
-			var ops []auditmodel.ContextOp
-			var nodeResp []auditmodel.ObjectRef
-			if len(node.refsBin) > 0 {
-				var err error
-				ops, nodeResp, err = auditmodel.DecodeTurnRefsWithLimit(node.refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
-				if err != nil {
-					return memoState{}, err
-				}
-			} else {
-				ops = legacyOps[node.turnID]
-				nodeResp = legacyResp[node.turnID]
-			}
-			var base []auditmodel.ObjectRef
-			parentDepth := 0
-			parentRows := 0
-			if node.parentID != nil {
-				pm := memo[*node.parentID]
-				parentDepth = pm.chainDepth
-				parentRows = pm.chainRows
-				switch node.parentBase {
-				case "request":
-					base = pm.reqRefs
-				case "post_turn":
-					base = append(cloneObjectRefs(pm.reqRefs), pm.respRefs...)
-					parentRows += len(pm.respRefs)
-				}
-			}
-			reqRefs, err := auditmodel.ApplyDelta(base, ops)
-			if err != nil {
-				return memoState{}, err
-			}
-			memo[node.turnID] = memoState{
-				reqRefs:    reqRefs,
-				respRefs:   nodeResp,
-				chainDepth: parentDepth + 1,
-				chainRows:  parentRows + len(ops),
-			}
-		}
-		return memo[turnID], nil
+	// 4. Bounded-frontier DAG reconstruction: evicts non-seed ancestors from
+	//    memo immediately after their last child finishes ApplyDelta.
+	memo, _, err := reconstructHydratedDAG(nodes, seedSet, legacyOps, legacyResp)
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]*turnParentEntry, 0, len(seeds))
 	for _, r := range seeds {
-		st, err := reconstruct(r.turnID)
-		if err != nil {
-			return nil, err
+		st, ok := memo[r.turnID]
+		if !ok {
+			return nil, pgx.ErrNoRows
 		}
 		entry := &turnParentEntry{
 			TurnID:         r.turnID,

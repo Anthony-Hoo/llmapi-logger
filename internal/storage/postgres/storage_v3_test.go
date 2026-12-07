@@ -1946,4 +1946,157 @@ SELECT MAX(d) FROM c`, turnID).Scan(&depth)
 	}
 }
 
+// TestV3BatchedAncestorHydrationBoundsMemoToFrontier verifies that
+// reconstructHydratedDAG releases non-seed ancestors immediately after their
+// last child consumes them, bounding peak live memo entries to O(frontier + seeds)
+// rather than O(chain depth), on both deep linear chains and branched trees.
+func TestV3BatchedAncestorHydrationBoundsMemoToFrontier(t *testing.T) {
+	t.Parallel()
+
+	makeRef := func(slot, label string) auditmodel.ObjectRef {
+		h := sha256.Sum256([]byte(slot + ":" + label))
+		sh := sha256.Sum256([]byte("sem:" + slot + ":" + label))
+		return auditmodel.ObjectRef{Slot: slot, ObjectHash: h[:], SemanticHash: sh[:]}
+	}
+	encodeAppend := func(prevLen int, newReq, resp auditmodel.ObjectRef) []byte {
+		var ops []auditmodel.ContextOp
+		if prevLen > 0 {
+			ops = append(ops, auditmodel.ContextOp{Operation: auditmodel.OperationRetain, Count: prevLen})
+		}
+		ops = append(ops, auditmodel.ContextOp{Operation: auditmodel.OperationInsert, Count: 1, Ref: &newReq})
+		bin, err := auditmodel.EncodeTurnRefs(ops, []auditmodel.ObjectRef{resp})
+		if err != nil {
+			t.Fatalf("EncodeTurnRefs: %v", err)
+		}
+		return bin
+	}
+
+	// 1. 500-turn linear chain: single leaf seed -> peakMemo must be <= 2.
+	const linearN = 500
+	buildLinear := func() map[string]hydratedAncNode {
+		nodes := make(map[string]hydratedAncNode, linearN)
+		for i := 1; i <= linearN; i++ {
+			id := fmt.Sprintf("lin-%04d", i)
+			var pid *string
+			base := "root"
+			prevPostLen := 0
+			if i > 1 {
+				p := fmt.Sprintf("lin-%04d", i-1)
+				pid = &p
+				base = "post_turn"
+				prevPostLen = 2 * (i - 1)
+			}
+			reqRef := makeRef(auditmodel.SlotMessages, fmt.Sprintf("u-%d", i))
+			respRef := makeRef(auditmodel.SlotOutput, fmt.Sprintf("a-%d", i))
+			nodes[id] = hydratedAncNode{
+				turnID:     id,
+				parentID:   pid,
+				parentBase: base,
+				refsBin:    encodeAppend(prevPostLen, reqRef, respRef),
+			}
+		}
+		return nodes
+	}
+
+	memo1, peak1, err := reconstructHydratedDAG(buildLinear(), map[string]struct{}{"lin-0500": {}}, nil, nil)
+	if err != nil {
+		t.Fatalf("linear single-seed reconstruct: %v", err)
+	}
+	if peak1 > 2 {
+		t.Fatalf("linear single-seed peakMemo = %d, want <= 2 (O(frontier))", peak1)
+	}
+	if len(memo1) != 1 {
+		t.Fatalf("linear single-seed retained memo len = %d, want 1", len(memo1))
+	}
+	if st := memo1["lin-0500"]; st.chainDepth != linearN || len(st.reqRefs) != 2*linearN-1 {
+		t.Fatalf("lin-0500 state = depth %d refs %d, want depth %d refs %d", st.chainDepth, len(st.reqRefs), linearN, 2*linearN-1)
+	}
+
+	// 2. 500-turn linear chain with 32 tail seeds -> peakMemo must be <= 33 (1 + len(seeds)).
+	tailSeeds := make(map[string]struct{}, 32)
+	for i := linearN - 31; i <= linearN; i++ {
+		tailSeeds[fmt.Sprintf("lin-%04d", i)] = struct{}{}
+	}
+	memo32, peak32, err := reconstructHydratedDAG(buildLinear(), tailSeeds, nil, nil)
+	if err != nil {
+		t.Fatalf("linear 32-seed reconstruct: %v", err)
+	}
+	if peak32 > len(tailSeeds)+1 {
+		t.Fatalf("linear 32-seed peakMemo = %d, want <= %d", peak32, len(tailSeeds)+1)
+	}
+	if len(memo32) != len(tailSeeds) {
+		t.Fatalf("linear 32-seed retained memo len = %d, want %d", len(memo32), len(tailSeeds))
+	}
+	if st := memo32["lin-0469"]; st.chainDepth != 469 || len(st.reqRefs) != 2*469-1 {
+		t.Fatalf("lin-0469 state = depth %d refs %d, want depth 469 refs %d", st.chainDepth, len(st.reqRefs), 2*469-1)
+	}
+
+	// 3. Branched tree: 200-turn trunk + 3 independent 100-turn branches (500 nodes, 3 leaf seeds).
+	//    DFS finishes each branch before starting the next -> peakMemo <= 5 (not 500).
+	branched := make(map[string]hydratedAncNode, 500)
+	for i := 1; i <= 200; i++ {
+		id := fmt.Sprintf("tr-%04d", i)
+		var pid *string
+		base := "root"
+		prevPostLen := 0
+		if i > 1 {
+			p := fmt.Sprintf("tr-%04d", i-1)
+			pid = &p
+			base = "post_turn"
+			prevPostLen = 2 * (i - 1)
+		}
+		branched[id] = hydratedAncNode{
+			turnID:     id,
+			parentID:   pid,
+			parentBase: base,
+			refsBin:    encodeAppend(prevPostLen, makeRef(auditmodel.SlotMessages, id), makeRef(auditmodel.SlotOutput, id)),
+		}
+	}
+	branchSeeds := make(map[string]struct{}, 3)
+	for b := 1; b <= 3; b++ {
+		for j := 1; j <= 100; j++ {
+			id := fmt.Sprintf("br%d-%04d", b, j)
+			p := "tr-0200"
+			if j > 1 {
+				p = fmt.Sprintf("br%d-%04d", b, j-1)
+			}
+			prevPostLen := 2 * (200 + j - 1)
+			branched[id] = hydratedAncNode{
+				turnID:     id,
+				parentID:   &p,
+				parentBase: "post_turn",
+				refsBin:    encodeAppend(prevPostLen, makeRef(auditmodel.SlotMessages, id), makeRef(auditmodel.SlotOutput, id)),
+			}
+			if j == 100 {
+				branchSeeds[id] = struct{}{}
+			}
+		}
+	}
+	memoB, peakB, err := reconstructHydratedDAG(branched, branchSeeds, nil, nil)
+	if err != nil {
+		t.Fatalf("branched reconstruct: %v", err)
+	}
+	if peakB > len(branchSeeds)+3 {
+		t.Fatalf("branched peakMemo = %d, want <= %d", peakB, len(branchSeeds)+3)
+	}
+	if len(memoB) != 3 {
+		t.Fatalf("branched retained memo len = %d, want 3", len(memoB))
+	}
+	for id := range branchSeeds {
+		if st := memoB[id]; st.chainDepth != 300 || len(st.reqRefs) != 599 {
+			t.Fatalf("%s state = depth %d refs %d, want depth 300 refs 599", id, st.chainDepth, len(st.reqRefs))
+		}
+	}
+
+	// 4. Cycle detection must still fail cleanly.
+	pA, pB := "cyc-b", "cyc-a"
+	cyc := map[string]hydratedAncNode{
+		"cyc-a": {turnID: "cyc-a", parentID: &pA, parentBase: "post_turn"},
+		"cyc-b": {turnID: "cyc-b", parentID: &pB, parentBase: "post_turn"},
+	}
+	if _, _, err := reconstructHydratedDAG(cyc, map[string]struct{}{"cyc-a": {}}, nil, nil); err == nil {
+		t.Fatal("expected cycle error from reconstructHydratedDAG")
+	}
+}
+
 var _ = archive.Digest
