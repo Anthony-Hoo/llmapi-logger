@@ -22,6 +22,7 @@ import (
 
 	"llmapi-logger/internal/archive/bundle"
 	"llmapi-logger/internal/archive/runner"
+	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/archivecli"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/protofixture"
@@ -610,7 +611,7 @@ func TestPostgresArchiveKeepsATamperedAuditHot(t *testing.T) {
 	ids := env.auditIDs()
 	tampered := ids[len(ids)/2]
 	if _, err := env.db.Exec(`UPDATE integrity_events SET event_mac = set_byte(event_mac, 0, get_byte(event_mac, 0) # 1)
-WHERE audit_id = $1 AND event_type = 'capture_finalized'`, tampered); err != nil {
+WHERE audit_id = $1 AND event_type IN ('capture_finalized', 'audit_finalized')`, tampered); err != nil {
 		t.Fatal(err)
 	}
 	env.due()
@@ -698,13 +699,58 @@ func TestPostgresArchiveDefersOneUnarchivableMember(t *testing.T) {
 	// A turn no other turn builds on, and its own answer object.
 	var bad string
 	var object []byte
-	if err := env.db.QueryRow(`
+	err := env.db.QueryRow(`
 SELECT t.audit_id, i.object_hash FROM turns AS t JOIN turn_response_items AS i ON i.turn_id = t.turn_id
 JOIN audit_records AS a ON a.audit_id = t.audit_id
 WHERE NOT EXISTS (SELECT 1 FROM turns AS c WHERE c.parent_turn_id = t.turn_id)
   AND (SELECT COUNT(*) FROM turn_response_items AS o WHERE o.object_hash = i.object_hash) = 1
   AND NOT EXISTS (SELECT 1 FROM turn_context_ops AS p WHERE p.object_hash = i.object_hash)
-ORDER BY a.started_at_ns LIMIT 1 OFFSET 1`).Scan(&bad, &object); err != nil {
+ORDER BY a.started_at_ns LIMIT 1 OFFSET 1`).Scan(&bad, &object)
+	if err == sql.ErrNoRows {
+		// Capture v3 stores turn references in turns.refs_bin and tracks
+		// object references in content_objects.v3_ref_count.
+		rows, qErr := env.db.Query(`
+SELECT t.audit_id, t.refs_bin FROM turns AS t
+JOIN audit_records AS a ON a.audit_id = t.audit_id
+WHERE NOT EXISTS (SELECT 1 FROM turns AS c WHERE c.parent_turn_id = t.turn_id)
+  AND t.refs_bin IS NOT NULL
+ORDER BY a.started_at_ns`)
+		if qErr != nil {
+			t.Fatal(qErr)
+		}
+		defer rows.Close()
+		foundCount := 0
+		for rows.Next() {
+			var aid string
+			var refsBin []byte
+			if scanErr := rows.Scan(&aid, &refsBin); scanErr != nil {
+				t.Fatal(scanErr)
+			}
+			_, respRefs, decErr := auditmodel.DecodeTurnRefs(refsBin)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			for _, ref := range respRefs {
+				var refCount int
+				if cErr := env.db.QueryRow(`SELECT v3_ref_count FROM content_objects WHERE object_hash = $1`, ref.ObjectHash).Scan(&refCount); cErr == nil && refCount == 1 {
+					foundCount++
+					if foundCount == 2 || bad == "" {
+						bad = aid
+						object = ref.ObjectHash
+					}
+					break
+				}
+			}
+			if foundCount >= 2 {
+				break
+			}
+		}
+		if bad == "" {
+			t.Fatal("no unique v3 leaf response content object found")
+		}
+		err = nil
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	env.due()

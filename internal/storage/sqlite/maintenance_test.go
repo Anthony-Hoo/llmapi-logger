@@ -163,6 +163,7 @@ func TestDeleteExpiredCheckpointsRetainedChildAndCollectsUnreachableObjects(t *t
 		},
 		RequestOriginal:  map[string]any{"model": "model-example", "messages": []any{userMessage}},
 		ResponseOriginal: parentResponse, ResponseID: "response-parent", CreatedAtNS: 100,
+		UseLegacyGZIP:    true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +200,7 @@ func TestDeleteExpiredCheckpointsRetainedChildAndCollectsUnreachableObjects(t *t
 		},
 		RequestOriginal: childRequest, ResponseOriginal: childResponse,
 		PreviousResponseID: "response-parent", ResponseID: "response-child", CreatedAtNS: 2000,
+		UseLegacyGZIP:      true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)

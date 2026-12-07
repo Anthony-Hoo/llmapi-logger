@@ -66,6 +66,12 @@ const (
 	// batch.
 	writeRemoveArchived
 	writeRemoveArchivedGaps
+	// writeCommitAndFinalize is the atomic capture v3 + parse + turn + single
+	// audit_finalized integrity op (bulk_writer.go).
+	writeCommitAndFinalize
+	writeSaveAnalysisBatch
+	writeUpsertTokenLinkBatch
+	writeSaveProjectIdentityBatch
 )
 
 type writeRequest struct {
@@ -251,6 +257,10 @@ func (store *Store) submitAsync(ctx context.Context, request writeRequest) error
 			store.rememberFailedWrite(commit.finishRequest(request.sequence), store.submittedSequence)
 			store.holdStaged(commit.Finish.AuditID, commit.Chunks)
 		}
+		if fin, ok := request.data.(*commitAndFinalizeWrite); ok && request.kind == writeCommitAndFinalize && fin.FinalAttempt {
+			store.rememberFailedWrite(fin.finishRequest(request.sequence), store.submittedSequence)
+			store.holdStaged(fin.Finish.AuditID, fin.Chunks)
+		}
 		return ErrQueueFull
 	}
 }
@@ -295,9 +305,12 @@ func (store *Store) runWriter() {
 			return
 		}
 
+		// Zero-delay leader-follower group commit: execute immediately when idle
+		// (0ms artificial sleep) while non-blockingly draining every write that
+		// arrived while PostgreSQL committed the previous batch.
 		batch := make([]writeRequest, 0, writerBatchSize)
 		batch = append(batch, first)
-		timer := time.NewTimer(writerBatchDelay)
+		firstNative := isNativePgxOp(first)
 		queueClosed := false
 		payloadBytes := first.payloadBytes
 
@@ -309,20 +322,14 @@ func (store *Store) runWriter() {
 					queueClosed = true
 					break collect
 				}
-				if request.alone() {
+				if request.alone() || isNativePgxOp(request) != firstNative {
 					pending = &request
 					break collect
 				}
 				batch = append(batch, request)
 				payloadBytes += request.payloadBytes
-			case <-timer.C:
-				break collect
-			}
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
 			default:
+				break collect
 			}
 		}
 
@@ -336,6 +343,9 @@ func (store *Store) runWriter() {
 			for _, request := range batch {
 				if commit, ok := request.data.(*commitWrite); ok && request.kind == writeCommitAudit && !commit.FinalAttempt {
 					// The session retries; recovery must not finalize first.
+					continue
+				}
+				if fin, ok := request.data.(*commitAndFinalizeWrite); ok && request.kind == writeCommitAndFinalize && !fin.FinalAttempt {
 					continue
 				}
 				store.rememberFailedWrite(request, request.sequence)
@@ -358,9 +368,19 @@ func (store *Store) runWriter() {
 					commit := request.data.(*commitWrite)
 					if results[index] != nil && !errors.Is(results[index], sql.ErrNoRows) {
 						store.rememberFailedWrite(commit.finishRequest(request.sequence), request.sequence)
+						store.holdV3Record(commit.Finish.AuditID, commit.Record)
 						store.holdStaged(commit.Finish.AuditID, commit.Chunks)
 					} else if results[index] == nil {
 						store.forgetFinishedRecovery(commit.Finish.AuditID)
+					}
+				case writeCommitAndFinalize:
+					fin := request.data.(*commitAndFinalizeWrite)
+					if results[index] != nil && !errors.Is(results[index], sql.ErrNoRows) {
+						store.rememberFailedWrite(fin.finishRequest(request.sequence), request.sequence)
+						store.holdV3Record(fin.Finish.AuditID, &fin.Record)
+						store.holdStaged(fin.Finish.AuditID, fin.Chunks)
+					} else if results[index] == nil {
+						store.forgetFinishedRecovery(fin.Finish.AuditID)
 					}
 				}
 			}
@@ -370,7 +390,7 @@ func (store *Store) runWriter() {
 		}
 		for index, request := range batch {
 			if request.ack != nil {
-				if err != nil && request.kind == writeCommitAudit {
+				if err != nil && (request.kind == writeCommitAudit || request.kind == writeCommitAndFinalize) {
 					// The caller may retry a batch-level failure (B.8).
 					request.ack <- fmt.Errorf("%w: %w", ErrWriteBatchFailed, err)
 				} else if err != nil {
@@ -385,65 +405,6 @@ func (store *Store) runWriter() {
 			return
 		}
 	}
-}
-
-// Known local errors can be isolated. Storage errors fail the whole batch even
-// when PostgreSQL could otherwise recover the transaction with a savepoint.
-func (store *Store) commitBatch(batch []writeRequest) ([]error, bool, error) {
-	ctx := context.Background()
-	if len(batch) == 1 && batch[0].policy != nil {
-		operation := batch[0].policy
-		if !operation.state.CompareAndSwap(0, 1) {
-			return []error{operation.ctx.Err()}, false, nil
-		}
-		ctx = operation.ctx
-	}
-	transaction, err := store.beginWrite(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("postgres writer: begin batch: %w", err)
-	}
-	defer transaction.Rollback()
-	results := make([]error, len(batch))
-	wrote := false
-	for index, request := range batch {
-		if _, err := transaction.Exec("SAVEPOINT writer_operation"); err != nil {
-			return nil, false, fmt.Errorf("postgres writer: savepoint: %w", err)
-		}
-		before := transaction.mutations
-		results[index] = store.applyWrite(transaction, request)
-		if results[index] != nil && ctx.Err() != nil {
-			return nil, false, ctx.Err()
-		}
-		if results[index] != nil {
-			var integrityFailure storedObjectIntegrityError
-			if errors.As(results[index], &integrityFailure) {
-				// Detection remains valid even if this operation rolls back.
-				// Isolate its write failure, but latch readiness unhealthy.
-				store.payloadState.Store(integrityPayloadsFailed)
-			}
-			if !canIsolateWriteError(results[index]) {
-				return nil, false, results[index]
-			}
-			if _, err := transaction.Exec("ROLLBACK TO writer_operation"); err != nil {
-				return nil, false, fmt.Errorf("postgres writer: rollback operation: %w", err)
-			}
-			transaction.mutations = before
-			if err := markCaptureWriteFailed(transaction, request); err != nil {
-				return nil, false, err
-			}
-		}
-		wrote = wrote || transaction.mutations > before
-		if _, err := transaction.Exec("RELEASE writer_operation"); err != nil {
-			return nil, false, fmt.Errorf("postgres writer: release operation: %w", err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	if err := transaction.Commit(); err != nil {
-		return nil, false, fmt.Errorf("postgres writer: commit batch: %w", err)
-	}
-	return results, wrote, nil
 }
 
 type localWriteError string
@@ -507,6 +468,8 @@ func markCaptureWriteFailed(transaction dbTransaction, request writeRequest) err
 		}
 	case writeCommitAudit:
 		auditIDs = []string{request.data.(*commitWrite).Finish.AuditID}
+	case writeCommitAndFinalize:
+		auditIDs = []string{request.data.(*commitAndFinalizeWrite).Finish.AuditID}
 	}
 	for _, auditID := range auditIDs {
 		if _, err := transaction.Exec(`
@@ -564,6 +527,15 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 			return ErrRecoveryOverflow
 		}
 		record := request.data.(AuditRecord)
+		if storage.EffectiveCaptureVersion(record.CaptureVersion) == CaptureVersion3 {
+			_, err := transaction.Exec(`
+INSERT INTO audit_inflight (audit_id, started_at_ns, payload_bin)
+VALUES ($1, $2, $3)`, record.AuditID, record.StartedAtNS, encodeInflightPayload(record))
+			if err != nil {
+				return fmt.Errorf("postgres writer: begin v3 inflight: %w", err)
+			}
+			return nil
+		}
 		if err := insertAudit(transaction, record); err != nil {
 			return err
 		}
@@ -589,7 +561,7 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 		if err := store.prepareFinalization(transaction, request.data.(*AuditFinish).AuditID); err != nil {
 			return err
 		}
-		return finishAudit(transaction, request.data.(*AuditFinish), signer, legacyDedup)
+		return finishAudit(transaction, store.caches, request.data.(*AuditFinish), signer, legacyDedup)
 	case writeCheckpoint:
 		return applyCheckpoint(transaction, request.data.(*checkpointWrite))
 	case writeCommitAudit:
@@ -597,7 +569,16 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 		if err := store.prepareFinalization(transaction, commit.Finish.AuditID); err != nil {
 			return err
 		}
-		return applyCommit(transaction, commit, signer)
+		if storage.EffectiveCaptureVersion(commit.CaptureVersion) == CaptureVersion3 {
+			return applyCommitV3SQL(transaction, commit, signer, store.caches)
+		}
+		return applyCommit(transaction, store.caches, commit, signer)
+	case writeCommitAndFinalize:
+		item := request.data.(*commitAndFinalizeWrite)
+		if err := store.prepareFinalization(transaction, item.Finish.AuditID); err != nil {
+			return err
+		}
+		return applyCommitAndFinalizeV3SQL(transaction, item, signer, store.caches)
 	case writeRestoreStagedChunks:
 		return restoreStagedChunks(transaction, request.data.(*stagedRestoreWrite))
 	case writeResetProcessingParses:
@@ -605,13 +586,13 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 	case writeClaimPendingParse:
 		return claimPendingParse(transaction, request.data.(*parseClaim))
 	case writeReleaseProcessingParse:
-		return releaseProcessingParse(transaction, request.data.(string), signer, time.Now())
+		return releaseProcessingParse(transaction, store.caches, request.data.(string), signer, time.Now())
 	case writeSaveParsedResult:
-		return saveParsedResult(transaction, request.data.(ParsedResult), signer)
+		return saveParsedResult(transaction, store.caches, request.data.(ParsedResult), signer)
 	case writeSaveParsedAudit:
-		return saveParsedAudit(transaction, request.data.(ParsedAudit), signer)
+		return saveParsedAuditCached(transaction, store.caches, request.data.(ParsedAudit), signer)
 	case writeRecoverInterruptedAudits:
-		return recoverInterruptedAudits(transaction, request.data.(*recoveryRequest), signer)
+		return recoverInterruptedAudits(transaction, store.caches, request.data.(*recoveryRequest), signer)
 	case writeInsertAuditGaps:
 		return insertAuditGaps(transaction, request.data.([]AuditGap))
 	case writeDeleteExpired:
@@ -636,6 +617,27 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 		return deleteContentPolicyRule(transaction, request.data.(int64))
 	case writeSaveAnalysis:
 		return saveAnalysis(transaction, request.data.(AnalysisRow))
+	case writeSaveAnalysisBatch:
+		for _, row := range request.data.([]AnalysisRow) {
+			if err := saveAnalysis(transaction, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	case writeUpsertTokenLinkBatch:
+		for _, link := range request.data.([]TokenLink) {
+			if err := upsertTokenLink(transaction, link); err != nil {
+				return err
+			}
+		}
+		return nil
+	case writeSaveProjectIdentityBatch:
+		for _, row := range request.data.([]storage.ProjectIdentityRow) {
+			if err := saveProjectIdentity(transaction, row); err != nil {
+				return err
+			}
+		}
+		return nil
 	case writeOrg:
 		return request.data.(orgWrite)(transaction)
 	case writeDerived:
@@ -643,7 +645,13 @@ func (store *Store) applyWrite(transaction dbTransaction, request writeRequest) 
 	case writeArchive:
 		return request.data.(archiveWrite)(transaction)
 	case writeRemoveArchived:
-		return removeArchived(transaction, request.data.(*archiveRemovalRequest))
+		err := removeArchived(transaction, request.data.(*archiveRemovalRequest))
+		if err == nil && store.caches != nil {
+			store.caches.objects.Invalidate()
+			store.caches.turns.Invalidate()
+			store.caches.insights.Invalidate()
+		}
+		return err
 	case writeRemoveArchivedGaps:
 		return removeArchivedGaps(transaction, request.data.(*archiveGapRemovalRequest))
 	default:
@@ -852,11 +860,13 @@ INSERT INTO http_headers (
 }
 
 func insertChunk(transaction dbTransaction, chunk BodyChunk) error {
-	_, err := transaction.Exec(`
+	result, err := transaction.Exec(`
 INSERT INTO body_chunks (
     audit_id, stage, seq, "offset", plaintext_length, encoded_length,
     observed_at_ns, compression, data_enc
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+)
+SELECT $1::text, $2::text, $3::bigint, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8::text, $9::bytea
+WHERE EXISTS (SELECT 1 FROM body_streams WHERE audit_id = $1 AND stage = $2)`,
 		chunk.AuditID,
 		chunk.Stage,
 		chunk.Seq,
@@ -869,6 +879,13 @@ INSERT INTO body_chunks (
 	)
 	if err != nil {
 		return fmt.Errorf("postgres writer: add chunk: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("postgres writer: add chunk: %w", err)
+	}
+	if affected != 1 {
+		return localWriteError("postgres writer: add chunk missing parent body_streams row")
 	}
 	return nil
 }
@@ -963,7 +980,7 @@ var legacyDedup = [2]bool{true, true}
 // finishAudit finalizes one audit. dedupInDB selects the stage pairs
 // (request, response) whose equivalent bodies are merged here; CommitAudit
 // clears a pair it already decided in memory.
-func finishAudit(transaction dbTransaction, finish *AuditFinish, signer *security.IntegritySigner, dedupInDB [2]bool) error {
+func finishAudit(transaction dbTransaction, caches *writerCaches, finish *AuditFinish, signer *security.IntegritySigner, dedupInDB [2]bool) error {
 	// Recovery and a caller retry may meet after an uncertain Ack. A second
 	// finalization must not overwrite parsing/caller state or sign a new event.
 	var ended sql.NullInt64
@@ -1042,7 +1059,7 @@ WHERE audit_id = $1`, finish.AuditID); err != nil {
 	if err != nil {
 		return err
 	}
-	if err := appendIntegrityEvent(transaction, signer, finish.AuditID, integrityCaptureFinalized, payloadDigest, finish.EndedAtNS); err != nil {
+	if err := appendIntegrityEventCached(transaction, caches, signer, finish.AuditID, integrityCaptureFinalized, payloadDigest, finish.EndedAtNS); err != nil {
 		return err
 	}
 	return nil

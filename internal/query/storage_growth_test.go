@@ -121,6 +121,7 @@ func TestContentAddressedStorageGrowsWithUniqueTurnsInsteadOfRepeatedHistory(t *
 			t.Fatal(err)
 		}
 		turn.CreatedAtNS = int64(index*10 + 3)
+		turn.UseLegacyGZIP = true
 		prepared, err := auditmodel.Prepare(turn, cipher)
 		if err != nil {
 			t.Fatal(err)

@@ -44,6 +44,10 @@ type CallerStore interface {
 	UpdateTokenLinkBilling(context.Context, storage.BillingUpdate) error
 }
 
+type tokenLinkBatchStore interface {
+	UpsertTokenLinkBatch(context.Context, []storage.TokenLink) error
+}
+
 // LogLookup is implemented by Client and kept injectable for tests.
 type LogLookup interface {
 	LookupRequest(context.Context, string) (RequestLog, bool, error)
@@ -190,6 +194,7 @@ func (worker *Worker) run(ctx context.Context) {
 }
 
 func (worker *Worker) scan(ctx context.Context) {
+	batchStore, hasBatch := worker.store.(tokenLinkBatchStore)
 	for {
 		items, err := worker.store.ListDueCallerLookups(ctx, worker.now().UnixNano(), callerScanLimit)
 		if err != nil {
@@ -201,19 +206,40 @@ func (worker *Worker) scan(ctx context.Context) {
 		if len(items) == 0 {
 			return
 		}
+		var resolved []storage.TokenLink
+		if hasBatch {
+			resolved = make([]storage.TokenLink, 0, len(items))
+		}
 		for _, item := range items {
 			if ctx.Err() != nil {
-				return
+				break
 			}
-			worker.process(ctx, item)
+			link, ok := worker.resolve(ctx, item)
+			if !ok {
+				continue
+			}
+			if hasBatch {
+				resolved = append(resolved, link)
+			} else {
+				worker.saveTokenLink(ctx, link)
+			}
 		}
-		if len(items) < callerScanLimit {
+		if len(resolved) > 0 {
+			worker.saveTokenLinkBatch(ctx, batchStore, dedupeTokenLinks(resolved))
+		}
+		if ctx.Err() != nil || len(items) < callerScanLimit {
 			return
 		}
 	}
 }
 
 func (worker *Worker) process(ctx context.Context, item storage.CallerLookup) {
+	if link, ok := worker.resolve(ctx, item); ok {
+		worker.saveTokenLink(ctx, link)
+	}
+}
+
+func (worker *Worker) resolve(ctx context.Context, item storage.CallerLookup) (storage.TokenLink, bool) {
 	lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	record, found, err := worker.client.LookupRequest(lookupCtx, item.RequestID)
 	cancel()
@@ -225,12 +251,12 @@ func (worker *Worker) process(ctx context.Context, item storage.CallerLookup) {
 		case record.Billed() && !haveRate && !final:
 			// Never store a billing row without its conversion factor.
 			worker.retry(ctx, item, attempts, "billing_rate_missing")
-			return
+			return storage.TokenLink{}, false
 		case !record.Billed() && record.ConsumeRows == 0 && record.Complete && successStatus(item.StatusCode) && !final:
 			// A 2xx response with only error rows: the consume row may
 			// not have been written yet.
 			worker.retry(ctx, item, attempts, "billing_not_found")
-			return
+			return storage.TokenLink{}, false
 		}
 		link := storage.TokenLink{
 			AuditID: item.AuditID, NewAPIRequestID: item.RequestID,
@@ -244,16 +270,52 @@ func (worker *Worker) process(ctx context.Context, item storage.CallerLookup) {
 		} else if record.Billed() {
 			worker.logger.Warn("NewAPI billing stored as unbilled", "audit_id", item.AuditID, "error_code", "billing_rate_missing")
 		}
-		if saveErr := worker.store.UpsertTokenLink(context.WithoutCancel(ctx), link); saveErr != nil && ctx.Err() == nil {
-			worker.logger.Warn("NewAPI caller identity save failed", "audit_id", item.AuditID, "error_code", "caller_save_failed")
-		}
-		return
+		return link, true
 	}
 	category := "caller_not_found"
 	if err != nil {
 		category = "caller_lookup_failed"
 	}
 	worker.retry(ctx, item, attempts, category)
+	return storage.TokenLink{}, false
+}
+
+func (worker *Worker) saveTokenLink(ctx context.Context, link storage.TokenLink) {
+	if saveErr := worker.store.UpsertTokenLink(context.WithoutCancel(ctx), link); saveErr != nil && ctx.Err() == nil {
+		worker.logger.Warn("NewAPI caller identity save failed", "audit_id", link.AuditID, "error_code", "caller_save_failed")
+	}
+}
+
+func (worker *Worker) saveTokenLinkBatch(ctx context.Context, batchStore tokenLinkBatchStore, links []storage.TokenLink) {
+	if len(links) == 0 {
+		return
+	}
+	if err := batchStore.UpsertTokenLinkBatch(context.WithoutCancel(ctx), links); err == nil {
+		return
+	}
+	for _, link := range links {
+		worker.saveTokenLink(ctx, link)
+	}
+}
+
+func dedupeTokenLinks(links []storage.TokenLink) []storage.TokenLink {
+	if len(links) <= 1 {
+		return links
+	}
+	lastIdx := make(map[string]int, len(links))
+	for i, link := range links {
+		lastIdx[link.AuditID] = i
+	}
+	if len(lastIdx) == len(links) {
+		return links
+	}
+	out := make([]storage.TokenLink, 0, len(lastIdx))
+	for i, link := range links {
+		if lastIdx[link.AuditID] == i {
+			out = append(out, link)
+		}
+	}
+	return out
 }
 
 // retry persists one unsuccessful attempt: rescheduled while attempts remain,

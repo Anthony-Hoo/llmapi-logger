@@ -123,6 +123,7 @@ type HeaderSource struct {
 	CaptureVersion int
 	Rows           []HeaderEvidence
 	Block          *HeaderBlockEvidence
+	CaptureBlock   *CaptureBlock
 	StageSet       []string
 	// CaptureFailed is set when the audit's stored capture_status is failed:
 	// a write was rejected, so its block and its stage rows may legitimately
@@ -191,7 +192,10 @@ type AuditQueryDetail struct {
 	Headers       []HeaderEvidence
 	// HeaderBlock is the stored block of a version 2 audit; Headers is then
 	// empty.
-	HeaderBlock  *HeaderBlockEvidence
+	HeaderBlock *HeaderBlockEvidence
+	// CaptureBlock is the stored block of a version 3 audit; Headers and
+	// HeaderBlock are then empty.
+	CaptureBlock *CaptureBlock
 	Bodies       []BodyStream
 	ParsedResult *ParsedResultSummary
 	TurnGraph    *TurnGraph
@@ -209,6 +213,7 @@ func (detail AuditQueryDetail) HeaderSource() HeaderSource {
 		CaptureVersion: detail.Audit.CaptureVersion,
 		Rows:           detail.Headers,
 		Block:          detail.HeaderBlock,
+		CaptureBlock:   detail.CaptureBlock,
 		StageSet:       stages,
 		CaptureFailed:  detail.Audit.CaptureStatus == CaptureFailed,
 		Interrupted:    detail.Audit.ForwardStatus == ForwardInterrupted,

@@ -100,7 +100,7 @@ WHERE audit_id = $1
 
 const maxParseSaveFailures = 5
 
-func releaseProcessingParse(transaction dbTransaction, auditID string, signer *security.IntegritySigner, now time.Time) error {
+func releaseProcessingParse(transaction dbTransaction, caches *writerCaches, auditID string, signer *security.IntegritySigner, now time.Time) error {
 	if auditID == "" {
 		return errors.New("postgres writer: empty audit id")
 	}
@@ -121,7 +121,7 @@ WHERE audit_id = $1 AND parse_status = 'processing' AND forward_status <> 'rejec
 		nextAt = now.Add(30 * time.Second * time.Duration(1<<(failures-1))).UnixNano()
 	} else {
 		code := "parsed_result_save_failed"
-		if err := saveParsedResult(transaction, ParsedResult{
+		if err := saveParsedResult(transaction, caches, ParsedResult{
 			AuditID: auditID, ParserName: parserName, ParserVersion: "unknown",
 			Status: ParseError, ErrorCode: &code, ParsedAtNS: now.UnixNano(),
 		}, signer); err != nil {
@@ -139,8 +139,8 @@ WHERE audit_id = $3`, failures, nextAt, auditID)
 	return nil
 }
 
-func saveParsedResult(transaction dbTransaction, result ParsedResult, signer *security.IntegritySigner) error {
-	return saveParsedAudit(transaction, ParsedAudit{Result: result}, signer)
+func saveParsedResult(transaction dbTransaction, caches *writerCaches, result ParsedResult, signer *security.IntegritySigner) error {
+	return saveParsedAuditCached(transaction, caches, ParsedAudit{Result: result}, signer)
 }
 
 func boolDatabaseValue(value *bool) any {

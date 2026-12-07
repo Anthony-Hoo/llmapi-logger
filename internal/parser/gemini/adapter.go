@@ -20,6 +20,8 @@ func Adapter(name string) (base.Adapter, error) {
 			auditmodel.LayoutNone,
 			auditmodel.LayoutGeminiRequestSystemNone,
 			auditmodel.LayoutGeminiRequestSystemSingle,
+			auditmodel.LayoutGeminiRequestSystemNoneTools,
+			auditmodel.LayoutGeminiRequestSystemSingleTools,
 			auditmodel.LayoutMarkerEnvelope,
 			auditmodel.LayoutGeminiStreamResponse,
 		},

@@ -48,6 +48,25 @@ func Analyze(input Input, vocab *Vocabulary, fp Fingerprinter) (Analysis, error)
 	if err != nil {
 		return Analysis{}, err
 	}
+	return analyzeParsed(input, request, vocab, fp), nil
+}
+
+// AnalyzeParsed is a zero-reparse entrypoint for callers (such as parser) that
+// already decoded the request (and optionally response) JSON DOM.
+func AnalyzeParsed(input Input, requestRoot, responseRoot map[string]any, vocab *Vocabulary, fp Fingerprinter) (Analysis, error) {
+	if requestRoot != nil {
+		input.RequestRoot = requestRoot
+	}
+	if responseRoot != nil {
+		input.ResponseRoot = responseRoot
+	}
+	if responseRoot != nil || input.StopReason != "" {
+		input.SkipResponseReparse = true
+	}
+	return Analyze(input, vocab, fp)
+}
+
+func analyzeParsed(input Input, request *parsedRequest, vocab *Vocabulary, fp Fingerprinter) Analysis {
 	analysis := Analysis{
 		Version:         AnalysisVersion,
 		Model:           firstNonEmpty(input.RequestModel, input.ResponseModel),
@@ -126,7 +145,7 @@ func Analyze(input Input, vocab *Vocabulary, fp Fingerprinter) (Analysis, error)
 	}
 
 	analysis.applyResponse(input, vocab)
-	return analysis, nil
+	return analysis
 }
 
 // isUserMedia reports a genuine user-role image or document, as opposed to the
@@ -235,6 +254,13 @@ func OpeningUserHints(input Input, vocab *Vocabulary) []OpeningHint {
 	if err != nil {
 		return nil
 	}
+	return openingUserHintsParsed(request, vocab)
+}
+
+func openingUserHintsParsed(request *parsedRequest, vocab *Vocabulary) []OpeningHint {
+	if request == nil {
+		return nil
+	}
 	var texts []OpeningHint
 	msg := -1
 	blocks := 0
@@ -275,6 +301,13 @@ func SideRequestRole(input Input, vocab *Vocabulary) string {
 	}
 	request, err := parseRequest(input, vocab)
 	if err != nil {
+		return ""
+	}
+	return sideRequestRoleParsed(request, vocab)
+}
+
+func sideRequestRoleParsed(request *parsedRequest, vocab *Vocabulary) string {
+	if request == nil {
 		return ""
 	}
 	firstSystem, lastUser := "", ""

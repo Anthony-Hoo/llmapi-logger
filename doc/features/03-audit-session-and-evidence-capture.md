@@ -154,7 +154,7 @@ worker 通过 NewAPI 全站日志精确查询该 request ID，成功后只保存
 
 会话把一条 audit 写成最多四个 writer 操作（有阶段落暂存时，每个这样的阶段另加一个只写行的检查点，§13.4），Body 在内存里留到写库为止。这是 issue #59 第 3 阶段加的 unified 写入路径；当时默认的 legacy 路径（每个阶段、每组 Header、每个 1 MiB 块各是一个 writer 操作，一条典型流式请求 22 个）在 A/B 之后删去，`audit.write_path` 不再选择任何东西（模块 01 §4 第 18 项）。设计与维护者的决定见 [issue #59 第 3 阶段设计](../design/issue-59-stage3-write-path.md)，与设计不同的地方和删去 legacy 的记录见它的“实施记录”（R.8）。下文与 legacy 的对照只用来说明差别和旧的采集版本 1 记录是什么样子。
 
-存储声明自己不能承担这条写入路径时（`SupportsUnifiedWrite`），构造 `audit.Manager` 失败，审计不可用。PostgreSQL 存储写采集版本 2（Header 块），SQLite 存储只写版本 1（`captureVersionFor`）。观察层、阶段与 Body 的终态判定（`finishStageLocked`）和时钟读取与 legacy 路径相同，所以长度、SHA-256、状态、错误码、`body_stage_mismatch` 和“终止事件之后断开算完成”的规则都没有变；变的只是保留层和写库方式。
+存储声明自己不能承担这条写入路径时（`SupportsUnifiedWrite`），构造 `audit.Manager` 失败，审计不可用。PostgreSQL 存储默认写采集版本 3（见 §13.10；仍保留版本 1/2 完整读写兼容），SQLite 存储只写版本 1（`captureVersionFor`）。观察层、阶段与 Body 的终态判定（`finishStageLocked`）和时钟读取与 legacy 路径相同，所以长度、SHA-256、状态、错误码、`body_stage_mismatch` 和“终止事件之后断开算完成”的规则都没有变；变的只是保留层和写库方式。
 
 ### 13.1 阶段开始时做什么
 
@@ -301,6 +301,15 @@ Body 标为故障，阶段 partial，`capture_status` 为 partial，raw 保留 `
 - 不交明文作业，只交 id 作业。
 
 Header 插入被拒绝而阶段行保留时 `BeginAudit` 返回 nil；整批失败时 `BeginAudit` 照旧失败，strict 回 `503`。`storage.ErrorClass` 把这个值报告为 `inbound_stage_not_stored`。
+
+### 13.10 存储版本 3、内联终结快路径与延迟准入（PostgreSQL 迁移 009）
+
+在 PostgreSQL（schema 版本 9，模块 04 §3.11）上，采集会话使用采集版本 3（`capture_version = 3`）进一步压缩每条 audit 的行放大、MVCC 更新和数据库往返，同时保持四阶段观察、成对判定（§13.3）、内存预算与本地暂存（§13.4）以及重试语义（§13.5）不变：
+
+- **独立在途表 `audit_inflight` 与写一次不可变 `audit_records`**：在途登记写入极小的 `audit_inflight` 表，不再先插入 `audit_records` 再在终结和解析时多次 `UPDATE`。请求终结时在单次提交中删除对应的 `audit_inflight`（若存在）并一次性插入终态 `audit_records` 与单行 `audit_capture_blocks`（替代 4 行 `http_stages`、4 行 `body_streams`、`http_header_blocks` 和 `stream_timelines`，块格式见模块 09 §5.5）。只有按规则保留 raw（`retention_state = full`）的侧才写 `body_chunks`。
+- **`available` 模式延迟 `BeginAudit`**：在 v3 的 `available` 模式下，请求开始时先以原子健康快照检查 `store.Healthy()`（存储不健康时直接记 `GapReasonDBUnavailable` gap 并照常转发），快请求不再预先写 `audit_inflight`。若某个阶段触发暂存溢出，或流式请求持续超过 1 秒宽限期（`availableBeginGrace`），会话立即异步补发 `BeginAudit` 写入 `audit_inflight`，并在提交前通过 `beginWG.Wait()` 严格对齐，保证 `BeginAudit` 绝不会乱序落在提交之后。`strict` 模式仍保持 100% 同步 fail-closed `BeginAudit`（提交 `audit_inflight` 成功前绝不转发给 NewAPI，失败固定回 `503`）。
+- **内联终结快路径（`CommitAndFinalizeAudit`）**：当一条 v3 请求满足无块落暂存、全内存保留完整、且属于可内联解析范围（正常 2xx/3xx 完整轮次，或请求可用且通过重建校验的异常/仅请求轮次）时，会话在提交前调用 `parser.InlineParseAndNormalize`（模块 05 §5.2）于进程内完成协议解析、内容对象规范化、重建校验与按侧 raw 保留判定，并通过单次 writer 操作 `CommitAndFinalizeAudit` 将 `audit_records`、`audit_capture_blocks`、`parsed_results`、轮次、内容/二进制对象与单条 `audit_finalized` 完整性事件（模块 09 §7）原子提交：普通成功请求从不先写后删 `body_chunks`，异常记录只落保留侧的 raw 块。若不满足内联条件或内联解析/规范化失败，会话透明退回 v3 `CommitAudit`（写 `capture_finalized` 事件与待解析的 raw 块）并按 §13.8 交由异步 `parser.Worker` 处理，绝不改变转发字节。
+- **启动恢复与向后兼容**：启动时仍按 §13.6 先导入本地暂存，随后 `RecoverInterruptedAudits` 同时收尾遗留的 v3 `audit_inflight` 记录与旧版 v1/v2 `ended_at_ns IS NULL` 记录（标 `interrupted`/`partial`/`process_exit`，保留 full raw 并写 `capture_finalized`）。历史 v1/v2 记录照常读取与校验。
 
 ## 14. 测试
 

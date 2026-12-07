@@ -129,12 +129,19 @@ func TestStreamAndJSONResponsesShareItemObjects(t *testing.T) {
 		if !slices.Equal(streamItems, plainItems) || len(plainItems) == 0 {
 			t.Errorf("%s: stream items %q, non-stream items %q", test.label, streamItems, plainItems)
 		}
-		wantEchoes := []string(nil)
 		if strings.HasPrefix(test.parser, "openai.responses") {
-			wantEchoes = []string{auditmodel.SlotInstructions, auditmodel.SlotTools}
-		}
-		if !slices.Equal(echoes, wantEchoes) {
-			t.Errorf("%s: echo items %q, want %q", test.label, echoes, wantEchoes)
+			if len(echoes) < 2 || echoes[0] != auditmodel.SlotInstructions {
+				t.Errorf("%s: echo items %q, want instructions followed by per-tool items", test.label, echoes)
+			} else {
+				for _, slot := range echoes[1:] {
+					if slot != auditmodel.SlotTools {
+						t.Errorf("%s: echo items %q, unexpected slot %q", test.label, echoes, slot)
+						break
+					}
+				}
+			}
+		} else if len(echoes) != 0 {
+			t.Errorf("%s: echo items %q, want none", test.label, echoes)
 		}
 		if auditmodel.EqualHash(streamed.ResponseEnvelopeHash, plain.ResponseEnvelopeHash) {
 			t.Errorf("%s: the stream and non-stream envelopes are one object", test.label)
@@ -323,9 +330,13 @@ func TestStreamedConversationSharesObjectsWithTheNextRequest(t *testing.T) {
 					counts[kind]++
 				}
 			}
-			if counts["instructions"] != 1 || counts["tools"] != 1 {
+			secondCounts := map[string]int{}
+			for _, kind := range inserted[0][1] {
+				secondCounts[kind]++
+			}
+			if counts["instructions"] != 1 || counts["tool"] < 1 || secondCounts["instructions"] != 0 || secondCounts["tool"] != 0 {
 				encoded, _ := json.Marshal(counts)
-				t.Errorf("%s: echo objects inserted across both streamed turns: %s", test.label, encoded)
+				t.Errorf("%s: echo objects inserted across both streamed turns: %s (second turn: %v)", test.label, encoded, secondCounts)
 			}
 		}
 		t.Logf("%s: second turn inserts %d objects streamed %q, %d not streamed %q; reuses %q", test.label,

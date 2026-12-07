@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"llmapi-logger/internal/captureblock"
 )
 
 const (
@@ -41,12 +43,20 @@ func (store *Store) LoadAnalysisAuditMeta(ctx context.Context, auditID string) (
 	if store == nil || store.isClosed() {
 		return AnalysisAuditMeta{}, ErrClosed
 	}
+	if store.caches != nil {
+		if cached, ok := store.caches.insights.GetAuditMeta(auditID); ok {
+			return cached, nil
+		}
+	}
 	var meta AnalysisAuditMeta
 	var ended, first, last sql.NullInt64
 	var conversation sql.NullString
+	var captureVersion int64
+	var metaBin []byte
 	err := store.readerDB.QueryRowContext(ctx, `
 SELECT r.audit_id, r.started_at_ns, r.ended_at_ns, r.api_key_fpr,
-       t.first_event_at_ns, t.last_event_at_ns, g.conversation_id
+       t.first_event_at_ns, t.last_event_at_ns, g.conversation_id,
+       r.capture_version, cb.meta_bin
 FROM audit_records AS r
 LEFT JOIN body_streams AS b
   ON b.audit_id = r.audit_id AND b.stage = $1
@@ -54,8 +64,11 @@ LEFT JOIN stream_timelines AS t
   ON t.audit_id = b.audit_id AND t.stage = b.source_stage
 LEFT JOIN turns AS g
   ON g.audit_id = r.audit_id
+LEFT JOIN audit_capture_blocks AS cb
+  ON cb.audit_id = r.audit_id
 WHERE r.audit_id = $2`, StageResponseReceived, auditID).Scan(
 		&meta.AuditID, &meta.StartedAtNS, &ended, &meta.APIKeyFPR, &first, &last, &conversation,
+		&captureVersion, &metaBin,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -68,6 +81,24 @@ WHERE r.audit_id = $2`, StageResponseReceived, auditID).Scan(
 	meta.FirstEventAtNS = nullInt64Pointer(first)
 	meta.LastEventAtNS = nullInt64Pointer(last)
 	meta.ConversationID = nullStringPointer(conversation)
+	if captureVersion == CaptureVersion3 && len(metaBin) > 0 {
+		if decoded, err := captureblock.DecodeMeta(auditID, meta.StartedAtNS, metaBin); err == nil {
+			sourceStage := StageResponseReceived
+			for _, b := range decoded.Bodies {
+				if b.Stage == StageResponseReceived && b.SourceStage != "" {
+					sourceStage = b.SourceStage
+					break
+				}
+			}
+			for _, tl := range decoded.Timelines {
+				if tl.Stage == sourceStage {
+					meta.FirstEventAtNS = cloneInt64(tl.FirstEventAtNS)
+					meta.LastEventAtNS = cloneInt64(tl.LastEventAtNS)
+					break
+				}
+			}
+		}
+	}
 	return meta, nil
 }
 
@@ -123,6 +154,13 @@ func (store *Store) HasEarlierAnalysisStep(ctx context.Context, sessionID string
 	}
 	if len(apiKeyFPR) != AnalysisFingerprintSize {
 		return false, nil
+	}
+	if store.caches != nil {
+		if cached, ok := store.caches.insights.GetSession(apiKeyFPR, sessionID); ok {
+			if cached.StartedAtNS < startedAtNS || (cached.StartedAtNS == startedAtNS && cached.AuditID < auditID) {
+				return true, nil
+			}
+		}
 	}
 	var exists bool
 	err := store.readerDB.QueryRowContext(ctx, `

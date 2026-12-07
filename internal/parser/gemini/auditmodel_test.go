@@ -341,3 +341,44 @@ func TestStoredSize(t *testing.T) {
 			name, len(chunks), len(response.Data), compressed.Len(), plain, sealed)
 	}
 }
+
+func TestRequestToolsV2SplitsAndDeduplicates(t *testing.T) {
+	t.Parallel()
+	tools := `[{"functionDeclarations":[{"name":"read_file"}]},{"functionDeclarations":[{"name":"search"}]}]`
+	for _, tc := range []struct {
+		name   string
+		req    string
+		layout string
+	}{
+		{
+			name:   "system_none_tools",
+			req:    `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":` + tools + `}`,
+			layout: auditmodel.LayoutGeminiRequestSystemNoneTools,
+		},
+		{
+			name:   "system_single_tools",
+			req:    `{"systemInstruction":{"parts":[{"text":"be brief"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":` + tools + `}`,
+			layout: auditmodel.LayoutGeminiRequestSystemSingleTools,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, turn, prepared := normalize(t, GenerateContent, requestBody(tc.req), base.BodySource{})
+			if turn.RequestLayout != tc.layout {
+				t.Fatalf("layout = %s, want %s", turn.RequestLayout, tc.layout)
+			}
+			if _, exists := turn.RequestEnvelope.(map[string]any)["tools"]; exists {
+				t.Fatal("tools must be removed from envelope")
+			}
+			toolRefs := 0
+			for _, ref := range prepared.RequestRefs {
+				if ref.Slot == auditmodel.SlotTools {
+					toolRefs++
+				}
+			}
+			if toolRefs != 2 {
+				t.Fatalf("tool refs = %d, want 2", toolRefs)
+			}
+		})
+	}
+}

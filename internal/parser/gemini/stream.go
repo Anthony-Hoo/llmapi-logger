@@ -75,12 +75,21 @@ func (fold streamFold) complete() bool {
 	return fold.errored || fold.blocked || (fold.candidates > 0 && fold.finished == fold.candidates)
 }
 
+type cachedStream struct {
+	events []base.SSEEvent
+	fold   streamFold
+}
+
 // foldStream folds decoded Gemini chunks into the non-stream body:
 // snapshot fields keep their last reported value, candidates are keyed by
 // index (their position when a chunk sends none), and each candidate's parts
 // are appended in order, adjacent text pieces joined (see foldParts).
 func foldStream(events []base.SSEEvent) streamFold {
 	decoded, markerErr := streamevidence.DecodeEvents(events)
+	return foldStreamDecoded(decoded, markerErr)
+}
+
+func foldStreamDecoded(decoded []streamevidence.Event, markerErr error) streamFold {
 	fold := foldDecoded(decoded)
 	if fold.problem == nil {
 		fold.problem = markerErr

@@ -103,20 +103,22 @@ func TestNormalizeRequestSplitsMessagesAndSystem(t *testing.T) {
 	t.Parallel()
 	const messages = `"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"text","text":"second"}]}]`
 	for _, test := range []struct {
-		name, system, layout, slots string
-		systemInEnvelope            bool
+		name, system, tools, layout, slots string
+		systemInEnvelope, toolsInEnvelope  bool
 	}{
-		{name: "no system", layout: auditmodel.LayoutAnthropicMessagesRequestSystemNone, slots: "messages,messages"},
-		{name: "null system", system: `"system":null,`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemNone, slots: "messages,messages", systemInEnvelope: true},
-		{name: "string system", system: `"system":"be brief",`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingle, slots: "messages,messages,system"},
-		{name: "empty string system", system: `"system":"",`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingle, slots: "messages,messages,system"},
-		{name: "block system", system: `"system":[{"type":"text","text":"header"},{"type":"text","text":"be brief","cache_control":{"type":"ephemeral"}}],`,
-			layout: auditmodel.LayoutAnthropicMessagesRequestSystemArray, slots: "messages,messages,system,system"},
-		{name: "empty block system", system: `"system":[],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemArray, slots: "messages,messages"},
+		{name: "no system with tools", tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemNoneTools, slots: "messages,messages,tools"},
+		{name: "null system with tools", system: `"system":null,`, tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemNoneTools, slots: "messages,messages,tools", systemInEnvelope: true},
+		{name: "string system with tools", system: `"system":"be brief",`, tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingleTools, slots: "messages,messages,system,tools"},
+		{name: "empty string system with tools", system: `"system":"",`, tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingleTools, slots: "messages,messages,system,tools"},
+		{name: "block system with tools", system: `"system":[{"type":"text","text":"header"},{"type":"text","text":"be brief","cache_control":{"type":"ephemeral"}}],`,
+			tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemArrayTools, slots: "messages,messages,system,system,tools"},
+		{name: "empty block system with tools", system: `"system":[],`, tools: `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemArrayTools, slots: "messages,messages,tools"},
+		{name: "no tools uses v1", system: `"system":"be brief",`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingle, slots: "messages,messages,system"},
+		{name: "empty tools stays in envelope", system: `"system":"be brief",`, tools: `"tools":[],`, layout: auditmodel.LayoutAnthropicMessagesRequestSystemSingle, slots: "messages,messages,system", toolsInEnvelope: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			body := `{"model":"model-example","max_tokens":64,` + test.system + `"tools":[{"name":"lookup","input_schema":{"type":"object"}}],` + messages + `}`
+			body := `{"model":"model-example","max_tokens":64,` + test.system + test.tools + messages + `}`
 			turn, _, _ := normalize(t, messagesInput("audit-request", body, "", ""))
 			if turn.RequestLayout != test.layout || slots(turn.RequestItems) != test.slots {
 				t.Fatalf("layout/slots = %s / %s", turn.RequestLayout, slots(turn.RequestItems))
@@ -128,8 +130,8 @@ func TestNormalizeRequestSplitsMessagesAndSystem(t *testing.T) {
 			if _, exists := envelope["system"]; exists != test.systemInEnvelope {
 				t.Fatalf("system in envelope = %v", exists)
 			}
-			if _, exists := envelope["tools"]; !exists {
-				t.Fatal("tools must stay in the envelope")
+			if _, exists := envelope["tools"]; exists != test.toolsInEnvelope {
+				t.Fatalf("tools in envelope = %v, want %v", exists, test.toolsInEnvelope)
 			}
 			rebuilt, err := auditmodel.Assemble(turn.RequestLayout, turn.RequestEnvelope, turn.RequestItems)
 			if err != nil {
@@ -202,7 +204,7 @@ func TestResentHistoryReusesObjectsAndKeepsTheMessagePrefix(t *testing.T) {
 	if !bytes.Equal(earlier.RequestEnvelopeHash, later.RequestEnvelopeHash) {
 		t.Fatal("a changed system block or message list changed the envelope")
 	}
-	if len(earlier.RequestRefs) != 3 || len(later.RequestRefs) != 5 {
+	if len(earlier.RequestRefs) != 4 || len(later.RequestRefs) != 6 {
 		t.Fatalf("ref counts = %d / %d", len(earlier.RequestRefs), len(later.RequestRefs))
 	}
 	if !bytes.Equal(earlier.RequestRefs[0].ObjectHash, later.RequestRefs[0].ObjectHash) {

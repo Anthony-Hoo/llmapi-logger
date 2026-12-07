@@ -1,8 +1,13 @@
 package headerblock
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
+	"time"
 
 	"llmapi-logger/internal/bodycodec"
 	"llmapi-logger/internal/security"
@@ -10,6 +15,45 @@ import (
 )
 
 const blockAADPurpose = "header_block_v1"
+
+var headerBlockGZIPPool = sync.Pool{
+	New: func() any {
+		w, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return w
+	},
+}
+
+func compressHeaderBlockV2(plaintext []byte) (string, []byte, error) {
+	if len(plaintext) < 128 {
+		return bodycodec.CompressionNone, append([]byte(nil), plaintext...), nil
+	}
+	var output bytes.Buffer
+	output.Grow(len(plaintext)/2 + 32)
+	writer := headerBlockGZIPPool.Get().(*gzip.Writer)
+	writer.Reset(&output)
+	defer func() {
+		writer.Reset(io.Discard)
+		headerBlockGZIPPool.Put(writer)
+	}()
+	writer.Header.ModTime = time.Unix(0, 0)
+	writer.Header.OS = 255
+	if _, err := writer.Write(plaintext); err != nil {
+		_ = writer.Close()
+		return "", nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return "", nil, err
+	}
+	compressed := output.Bytes()
+	if len(compressed)+32 >= len(plaintext) {
+		clear(compressed)
+		return bodycodec.CompressionNone, append([]byte(nil), plaintext...), nil
+	}
+	return bodycodec.CompressionGZIP, compressed, nil
+}
 
 // BlockAAD is the associated data of a sealed block:
 // security.AAD(auditID, "header_block_v1", compression).
@@ -30,7 +74,7 @@ func Seal(c security.Cipher, auditID string, plaintext []byte) (compression stri
 	if len(plaintext) > MaxPlaintextLength {
 		return "", 0, nil, errors.New("headerblock: block exceeds the plaintext limit")
 	}
-	compression, encoded, err := bodycodec.Encode(plaintext, ContentType)
+	compression, encoded, err := compressHeaderBlockV2(plaintext)
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("headerblock: compress block: %w", err)
 	}

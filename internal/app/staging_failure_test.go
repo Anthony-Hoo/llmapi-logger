@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -63,11 +64,13 @@ func failureBackends() []failureBackend {
 			database: func(t *testing.T, cfg *config.Config, _ string) { cfg.DatabaseURL = newStagingSchema(t, dsn) },
 			assemble: func(ctx context.Context, cfg config.Config) auditRuntime { return assembleAudit(ctx, cfg, quiet) },
 			// RAISE EXCEPTION is SQLSTATE P0001: not isolatable, the batch fails.
+			// Cover both INSERT (capture v3 immutable audit_records) and UPDATE
+			// (capture v1/v2 finalized audit_records).
 			block: `CREATE FUNCTION block_finalization_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'blocked by test'; END $$;
-				CREATE TRIGGER block_finalization BEFORE UPDATE OF ended_at_ns ON audit_records FOR EACH ROW
+				CREATE TRIGGER block_finalization BEFORE INSERT OR UPDATE ON audit_records FOR EACH ROW
 				WHEN (NEW.ended_at_ns IS NOT NULL) EXECUTE FUNCTION block_finalization_fn()`,
 			isolated: `CREATE FUNCTION block_finalization_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'blocked by test' USING ERRCODE = '23514'; END $$;
-				CREATE TRIGGER block_finalization BEFORE UPDATE OF ended_at_ns ON audit_records FOR EACH ROW
+				CREATE TRIGGER block_finalization BEFORE INSERT OR UPDATE ON audit_records FOR EACH ROW
 				WHEN (NEW.ended_at_ns IS NOT NULL) EXECUTE FUNCTION block_finalization_fn()`,
 			unblock: `DROP TRIGGER block_finalization ON audit_records; DROP FUNCTION block_finalization_fn()`,
 			snapshot: func(ctx context.Context, store runtimeStore, id string) (storage.Snapshot, error) {
@@ -207,14 +210,14 @@ func runFailedCommit(t *testing.T, backend failureBackend, restart, isolated boo
 	var snapshot storage.Snapshot
 	for deadline := time.Now().Add(pipelineWait); ; {
 		snapshot, err = backend.snapshot(ctx, runtime.store, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if snapshot.Audit.EndedAtNS != nil {
+		if err == nil && snapshot.Audit.EndedAtNS != nil {
 			break
 		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("the audit was never finalized")
+			t.Fatalf("the audit was never finalized (last err=%v)", err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -238,6 +241,13 @@ func runFailedCommit(t *testing.T, backend failureBackend, restart, isolated boo
 	outcome.leftover = len(entries)
 	return outcome
 }
+
+type v2OnlyAuditStore struct{ audit.Store }
+
+func (v2OnlyAuditStore) SupportsUnifiedWrite() bool { return true }
+func (v2OnlyAuditStore) SupportsHeaderBlock() bool  { return true }
+func (v2OnlyAuditStore) SupportsCaptureV3() bool    { return false }
+func (v2OnlyAuditStore) SupportsZSTD() bool         { return false }
 
 // The spill checkpoint of the response is rejected in the writer: the audit
 // is failed, its response stage has no body row, and the final commit is
@@ -268,7 +278,21 @@ func TestAcknowledgedFailedCommitKeepsSkippedStagedChunks(t *testing.T) {
 				t.Fatal("audit store did not open")
 			}
 			execRaw(t, backend, cfg, rejectSpill[backend.name])
-			session, err := driveOverBudget(t, runtime.manager, overBudgetResponse())
+			// Spill checkpoints only exist on capture v1/v2 (capture v3 writes
+			// no mid-flight body_streams rows); wrap PostgreSQL as v2 here so
+			// the v2 spill-checkpoint rejection path remains covered live.
+			manager := runtime.manager
+			if backend.name == "postgres" {
+				v2Mgr, err := audit.NewManagerWithOptions(v2OnlyAuditStore{runtime.store}, runtime.cipher, runtime.fingerprints, cfg.Mode, slog.New(slog.NewTextHandler(io.Discard, nil)), audit.Options{
+					StageBytes: cfg.Audit.Memory.StageBytes,
+					Stager:     runtime.stager,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager = v2Mgr
+			}
+			session, err := driveOverBudget(t, manager, overBudgetResponse())
 			if err != nil {
 				t.Fatalf("commit not acknowledged: %v", err)
 			}

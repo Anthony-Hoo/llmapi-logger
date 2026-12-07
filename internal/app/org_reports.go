@@ -36,6 +36,7 @@ type orgAssembly struct {
 	configuration config.Config
 	logger        *slog.Logger
 	store         runtimeStore
+	batcher       *derivedBatcher
 	cipher        security.Cipher
 	vocabulary    *insights.Vocabulary
 	fingerprints  *security.AnalysisFingerprinter
@@ -66,7 +67,7 @@ func assembleOrgReports(assembly orgAssembly) (*orgreport.Service, error) {
 	if !ok || assembly.cipher == nil || assembly.fingerprints == nil || assembly.vocabulary == nil {
 		return nil, errors.New("org reports need the PostgreSQL store, the audit key and insights")
 	}
-	runner, err := insights.NewProjectRunner(store, assembly.cipher, assembly.vocabulary, assembly.fingerprints)
+	runner, err := insights.NewProjectRunner(wrapProjectStore(store, assembly.batcher), assembly.cipher, assembly.vocabulary, assembly.fingerprints)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +93,13 @@ func assembleOrgReports(assembly orgAssembly) (*orgreport.Service, error) {
 		allowlist := append(assembly.vocabulary.HeaderAllowlist(), assembly.vocabulary.ProjectHeaderAllowlist()...)
 		assembly.worker.SetHeaderAllowlist(allowlist)
 		assembly.worker.SetProjectAnalyzer(runner)
+		if assembly.batcher != nil {
+			assembly.batcher.SetOnProjectPersistFailed(func(auditIDs []string) {
+				for _, id := range auditIDs {
+					assembly.worker.RequeueProjectIdentity(id)
+				}
+			})
+		}
 		// Weekly snapshots ride the parser idle cadence; the tick only
 		// starts a guarded goroutine and never blocks parsing.
 		assembly.worker.AddIdleTask(service.SnapshotTick)

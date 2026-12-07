@@ -49,6 +49,8 @@ var rowChanges = []struct{ table, kind string }{
 	{"body_chunks", "inserted"}, {"body_chunks", "deleted"},
 	{"http_headers", "inserted"}, {"http_headers", "deleted"},
 	{"http_header_blocks", "inserted"}, {"http_header_blocks", "deleted"},
+	{"audit_capture_blocks", "inserted"},
+	{"audit_inflight", "inserted"}, {"audit_inflight", "deleted"},
 	{"audit_records", "updated"}, {"http_stages", "updated"}, {"body_streams", "updated"},
 }
 

@@ -185,6 +185,7 @@ func TestUnifiedCaptureVersion2MatchesLegacyOnPostgreSQL(t *testing.T) {
 			}
 			legacyShape := frozenLegacy[storedShape](t, "shape/"+label)
 			unifiedShape := readStoredShape(t, unifiedDB, client, unified.adminURL, unifiedCipher, unifiedID)
+			normalizeShapeChunkCodec(&legacyShape, &unifiedShape)
 			if !reflect.DeepEqual(legacyShape, unifiedShape) {
 				t.Fatalf("%s: stored audits differ:\n legacy  %+v\n unified %+v", label, legacyShape, unifiedShape)
 			}
@@ -201,18 +202,22 @@ func TestUnifiedCaptureVersion2MatchesLegacyOnPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAppIntegrity(t, unifiedConfigValue)
-	var versionTwo int
-	if err := unifiedDB.QueryRow(`SELECT COUNT(*) FROM audit_records WHERE capture_version = 2`).Scan(&versionTwo); err != nil || versionTwo != exchanges {
-		t.Fatalf("%d version 2 audits of %d: %v", versionTwo, exchanges, err)
+	var blockVersionCount int
+	if err := unifiedDB.QueryRow(`SELECT COUNT(*) FROM audit_records WHERE capture_version IN (2, 3)`).Scan(&blockVersionCount); err != nil || blockVersionCount != exchanges {
+		t.Fatalf("%d version 2/3 audits of %d: %v", blockVersionCount, exchanges, err)
 	}
-	// Header bytes per audit on these fixtures: the version 2 block plus
-	// user_agent_enc. "rows" is the stored row size (pg_column_size of the
-	// row), "tables" the tables with their indexes. The version 1 numbers
-	// next to these are in the stage 3 design (R.7).
+	// Header bytes per audit on these fixtures: the block (v2 http_header_blocks
+	// or v3 audit_capture_blocks) plus user_agent_enc.
 	var unifiedRows, unifiedCiphertext, unifiedAgents, unifiedTables, plaintext int64
-	if err := unifiedDB.QueryRow(`SELECT COALESCE(SUM(pg_column_size(b.*)), 0), COALESCE(SUM(octet_length(block_enc)), 0), COALESCE(SUM(plaintext_length), 0),
+	if err := unifiedDB.QueryRow(`SELECT
+		COALESCE((SELECT SUM(pg_column_size(b.*)) FROM http_header_blocks AS b), 0) +
+		COALESCE((SELECT SUM(pg_column_size(c.*)) FROM audit_capture_blocks AS c), 0),
+		COALESCE((SELECT SUM(octet_length(block_enc)) FROM http_header_blocks), 0) +
+		COALESCE((SELECT SUM(octet_length(sealed_enc)) FROM audit_capture_blocks), 0),
+		COALESCE((SELECT SUM(plaintext_length) FROM http_header_blocks), 0) +
+		COALESCE((SELECT SUM(sealed_len) FROM audit_capture_blocks), 0),
 		(SELECT COALESCE(SUM(octet_length(user_agent_enc)), 0) FROM audit_records),
-		pg_total_relation_size('http_header_blocks') + pg_total_relation_size('http_headers') FROM http_header_blocks AS b`).
+		pg_total_relation_size('http_header_blocks') + pg_total_relation_size('http_headers') + pg_total_relation_size('audit_capture_blocks')`).
 		Scan(&unifiedRows, &unifiedCiphertext, &plaintext, &unifiedAgents, &unifiedTables); err != nil {
 		t.Fatal(err)
 	}

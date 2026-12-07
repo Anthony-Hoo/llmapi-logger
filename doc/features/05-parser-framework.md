@@ -196,6 +196,15 @@ worker 生命周期取消导致的保存中止不计入写入失败预算，也�
 - **失败时。** 带证据的作业 panic、超时或保存失败，都按上一节 release，记录保持 pending，失败计数和退避照旧，之后由现有路径从库里解析。`retention_state` 不动，仍是 `pending`，不预先标 `full`。
 - **顺序。** 只有一个 FIFO，id 作业也在其中，所以除了队列满退到扫描的记录以外，解析顺序就是各请求 `CommitAudit` 确认的顺序，与 `Notify` 的保证相同。退到扫描的记录可能被交接在它之后的记录超过，这在 legacy 写入路径下同样存在，而且 `Notify` 的上限更低。
 
+### 5.2 内联解析快路径（Storage v3）
+
+在 PostgreSQL 存储版本 3（`capture_version = 3`，模块 03 §13.10）上，满足全内存保留（无块落暂存）、采集完整或请求可用条件的请求可在 `Finish` 提交前直接走内联快路径（`internal/parser/inline.go` 的 `InlineParseAndNormalize`）：
+
+- **覆盖范围**：同时覆盖正常 2xx/3xx 完整轮次（`StatusOK`）以及已验证的仅请求异常轮次（`StatusOK` 或 `StatusPartial`、`RequestLayout != LayoutNone`、`ResponseLayout == LayoutNone`，例如上游 4xx/5xx 或客户端提前取消但请求体完整可用）。
+- **同一套协议解析与校验逻辑**：内联快路径调用与异步 worker 完全相同的协议 parser、normalizer、`.tools.v2` 工具提取、`auditmodel.PrepareWithLookup` 和[模块 18](18-content-addressed-conversation-storage.md) §6 按侧 raw 保留规则；若为正常已验证完整轮次且无回退会话或半截响应消息，跳过冗余 `parsed_json_enc` 序列化。
+- **原子提交与无损回退**：内联产出的 `parsed_results`、轮次、内容/二进制对象与采集终态合并为一个 `CommitAndFinalizeAudit` 操作原子落库并写单条 `audit_finalized` 完整性事件，普通成功请求不再产生任何先写后删的 `body_chunks`。若请求不满足内联条件、落过暂存或内联解析/规范化失败，会话透明退回 `CommitAudit` 并按 §5.1 交给异步 `parser.Worker`，保持原有重试、退避和 `reconstruction_failed` 语义。
+- **下游零重解析派生**：内联提交成功后，已解析的请求 DOM（`RequestRoot`）与响应结果连同 `AnalysisAuditMeta` 一起交给异步派生批处理器（上下文洞察与可选项目标识），insights 通过 `AnalyzeParsed` 直接复用 DOM，避免再次反序列化整份请求 JSON（模块 20 §13）。
+
 ## 6. 证据读取
 
 parser 读取：
@@ -216,8 +225,8 @@ Header 按采集版本读（模块 09 §5.2）：
 
 OpenAI 请求拆分规则：
 
-- Chat：envelope 移除 `messages`，每条 message 成为一个有序 item；
-- Responses：`instructions` 与 `input` item 分离，保留 single/array/none 原布局；
+- Chat：envelope 移除 `messages`，每条 message 成为一个有序 item；存在 `tools[]` 数组时进一步按 `.tools.v2` 布局（`openai.chat.request.messages.tools.v2`）将每个工具定义拆为独立 `tools` slot item 跨轮去重；
+- Responses：`instructions` 与 `input` item 分离，保留 single/array/none 原布局；存在 `tools[]` 时同样使用对应的 `*.tools.v2` 布局逐条提取工具定义；
 - Completions：`prompt` 单值或数组分离；
 - `previous_response_id`、conversation/thread/cache key 作为父轮次关联证据；
 - `metadata` 中可能的 conversation/session 标识只用于域分离 hash，不进入普通日志。
@@ -226,7 +235,7 @@ OpenAI 请求拆分规则：
 
 provider 输入若包含保留 marker 名、畸形 JSON、错误 data URL/Base64、未知重建布局或重建 hash 不一致，normalizer 必须失败并保留 full raw。
 
-Anthropic Messages 的拆分规则见[模块 07](07-anthropic-protocol-parser.md) §8，Gemini 的见[模块 08](08-gemini-protocol-parser.md) §8，失败语义与上一段相同。
+Anthropic Messages 的拆分规则见[模块 07](07-anthropic-protocol-parser.md) §8，Gemini 的见[模块 08](08-gemini-protocol-parser.md) §8，二者同样支持对应的 `*.tools.v2` 布局逐条提取 `tools[]` 去重（旧布局原样可读），失败语义与上一段相同。
 
 ## 8. 状态语义
 

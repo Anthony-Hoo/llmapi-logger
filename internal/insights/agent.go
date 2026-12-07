@@ -50,14 +50,24 @@ func SyntheticAgentFPR(fp Fingerprinter, sessionID string) []byte {
 //
 // A nil vocab means the built-in vocabulary.
 func IdentifyAgent(input Input, vocab *Vocabulary) AgentIdentity {
+	return identifyAgentParsed(input, nil, vocab)
+}
+
+func identifyAgentParsed(input Input, parsed *parsedRequest, vocab *Vocabulary) AgentIdentity {
 	if vocab == nil {
 		vocab = defaultVocabulary()
+	}
+	sideRole := func() string {
+		if parsed != nil {
+			return sideRequestRoleParsed(parsed, vocab)
+		}
+		return SideRequestRole(input, vocab)
 	}
 	identity := AgentIdentity{Client: detectClient(input.Headers, vocab)}
 	rule, known := vocab.Clients[identity.Client]
 	if !known {
 		identity.Client = ClientUnknown
-		identity.Role = firstNonEmpty(SideRequestRole(input, vocab), RoleMain)
+		identity.Role = firstNonEmpty(sideRole(), RoleMain)
 		return identity
 	}
 
@@ -67,9 +77,15 @@ func IdentifyAgent(input Input, vocab *Vocabulary) AgentIdentity {
 	identity.ParentID = headerID(headers, rule.ParentHeaders, maxAgentIDBytes)
 	identity.Name = headerID(headers, rule.NameHeaders, maxAgentNameBytes)
 	parentSource := ""
+	var reqRoot map[string]any
+	if parsed != nil {
+		reqRoot = parsed.root
+	} else {
+		reqRoot = input.RequestRoot
+	}
 	if identity.ParentID != "" {
 		parentSource = LinkHeader
-	} else if parent := bodyID(input.Request, rule.ParentBodyPaths); parent != "" {
+	} else if parent := bodyIDFromRoot(reqRoot, input.Request, rule.ParentBodyPaths); parent != "" {
 		identity.ParentID, parentSource = parent, LinkBody
 	}
 	nodeFromHeader := identity.NodeID != ""
@@ -89,7 +105,7 @@ func IdentifyAgent(input Input, vocab *Vocabulary) AgentIdentity {
 
 	identity.Role = headerRole(headers, rule.RoleHeaders)
 	if identity.Role == "" {
-		identity.Role = SideRequestRole(input, vocab)
+		identity.Role = sideRole()
 	}
 	if identity.Role == "" {
 		identity.Role = RoleMain
@@ -169,15 +185,23 @@ func headerID(headers http.Header, names []string, limit int) string {
 
 // bodyID resolves dot-separated paths against the request JSON object and
 // returns the first string value within the id bound.
-func bodyID(request []byte, paths []string) string {
-	if len(paths) == 0 || len(request) == 0 {
+func bodyIDFromRoot(root map[string]any, request []byte, paths []string) string {
+	if len(paths) == 0 {
 		return ""
 	}
-	value, err := decodeJSON(request)
-	if err != nil {
+	if root == nil {
+		if len(request) == 0 {
+			return ""
+		}
+		value, err := decodeJSON(request)
+		if err != nil {
+			return ""
+		}
+		root = asMap(value)
+	}
+	if root == nil {
 		return ""
 	}
-	root := asMap(value)
 	for _, path := range paths {
 		current := any(root)
 		for _, key := range strings.Split(path, ".") {

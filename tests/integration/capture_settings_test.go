@@ -42,34 +42,16 @@ func adminBearerCall(t *testing.T, client *http.Client, method, target, token, b
 // of the running process: with 0 a failing final commit is attempted once,
 // with 2 three times, without a restart (design I.7).
 func TestCaptureSettingsRetryCountAppliesWithoutRestart(t *testing.T) {
-	// The upstream holds the exchange until each checkpoint of the audit in
-	// flight is in the database, so the final commit is a batch of its own
-	// and the injected failure below hits only the commit. A checkpoint lost
-	// with the commit's batch would mark the audit failed and let the retry
-	// through.
-	var ddl *sql.DB
-	waitForStage := func(stage string) {
-		deadline := time.Now().Add(integrationTimeout)
-		for time.Now().Before(deadline) {
-			var stored int
-			if err := ddl.QueryRow(`SELECT count(*) FROM http_stages s JOIN audit_records a USING (audit_id)
-WHERE a.ended_at_ns IS NULL AND s.stage = $1`, stage).Scan(&stored); err == nil && stored > 0 {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Errorf("checkpoint with %s did not reach the database", stage)
-	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		waitForStage("request_sent_to_newapi")
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusOK)
-		writer.(http.Flusher).Flush()
-		waitForStage("response_received_from_newapi")
 		_, _ = io.WriteString(writer, `{"id":"chatcmpl-1","object":"chat.completion","model":"model-example","choices":[{"index":0,"message":{"role":"assistant","content":"reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`)
 	}))
 	defer upstream.Close()
 	cfg := unifiedConfig(t, upstream.URL)
+	// Strict mode writes audit_inflight before the final commit so recovery can
+	// finalize the audit as failed after the final commit exhausts its retries.
+	cfg.Mode = "strict"
 	// A file value other than the two saved below, so the attempt counts can
 	// only come from the saved values.
 	cfg.Audit.CommitRetries = 4
@@ -79,10 +61,10 @@ WHERE a.ended_at_ns IS NULL AND s.stage = $1`, stage).Scan(&stored); err == nil 
 	settingsURL := running.adminURL + "/api/v1/settings/audit-capture"
 
 	// The final commit's batch fails at COMMIT (a deferred foreign key the
-	// commit's own UPDATE violates), which the session retries. The sequence
-	// counts the attempts: nextval survives the rollback. Recovery, which
-	// finalizes the audit as failed after the last attempt, is let through.
-	ddl, err = sql.Open("pgx", cfg.DatabaseURL)
+	// commit's own INSERT/UPDATE violates), which the session retries. The
+	// sequence counts the attempts: nextval survives the rollback. Recovery,
+	// which finalizes the audit as failed after the last attempt, is let through.
+	ddl, err := sql.Open("pgx", cfg.DatabaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +77,7 @@ BEGIN
 	INSERT INTO fail_commit_audit VALUES ('missing-parent');
 	RETURN NEW;
 END $$;
-CREATE TRIGGER fail_commit_audit AFTER UPDATE OF ended_at_ns ON audit_records FOR EACH ROW
+CREATE TRIGGER fail_commit_audit AFTER INSERT OR UPDATE ON audit_records FOR EACH ROW
 	WHEN (NEW.ended_at_ns IS NOT NULL AND NEW.capture_status = 'complete') EXECUTE FUNCTION fail_commit_audit_fn()`); err != nil {
 		t.Fatal(err)
 	}

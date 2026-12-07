@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/legacyoracle"
@@ -90,6 +92,26 @@ func readHeaderSource(t *testing.T, database *sql.DB, auditID string) storage.He
 	if err := database.QueryRow(`SELECT capture_version FROM audit_records WHERE audit_id = $1`, auditID).Scan(&source.CaptureVersion); err != nil {
 		t.Fatal(err)
 	}
+	if source.CaptureVersion == storage.CaptureVersion3 {
+		var started int64
+		var block storage.CaptureBlock
+		switch err := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin, b.sealed_comp, b.sealed_len, b.sealed_enc
+FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, auditID).
+			Scan(&started, &block.MetaBin, &block.SealedComp, &block.SealedLen, &block.SealedEnc); {
+		case err == nil:
+			source.CaptureBlock = &block
+			meta, decErr := captureblock.DecodeMeta(auditID, started, block.MetaBin)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			for _, st := range meta.Stages {
+				source.StageSet = append(source.StageSet, st.Stage)
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			t.Fatal(err)
+		}
+		return source
+	}
 	rows, err := database.Query(`SELECT stage, kind, name, value_index, value_length, value_enc FROM http_headers WHERE audit_id = $1`, auditID)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +149,22 @@ func readHeaderSource(t *testing.T, database *sql.DB, auditID string) storage.He
 
 func expandStoredHeaders(t *testing.T, database *sql.DB, cipher security.Cipher, auditID string) []headerblock.Value {
 	t.Helper()
-	values, err := headerblock.Expand(cipher, auditID, readHeaderSource(t, database, auditID))
+	source := readHeaderSource(t, database, auditID)
+	if source.CaptureVersion == storage.CaptureVersion3 {
+		if source.CaptureBlock == nil || len(source.CaptureBlock.SealedEnc) == 0 {
+			return nil
+		}
+		requestURI, stages, err := captureblock.OpenHeadersAndURI(cipher, auditID, source.CaptureBlock.SealedComp, source.CaptureBlock.SealedLen, source.CaptureBlock.SealedEnc)
+		if err != nil {
+			t.Fatalf("%s: open v3 capture block headers: %v", auditID, err)
+		}
+		clear(requestURI)
+		if err := headerblock.CheckStageSet(stages, source.StageSet); err != nil {
+			t.Fatalf("%s: v3 stage set mismatch: %v", auditID, err)
+		}
+		return headerblock.Flatten(stages)
+	}
+	values, err := headerblock.Expand(cipher, auditID, source)
 	if err != nil {
 		t.Fatalf("%s: expand headers: %v", auditID, err)
 	}
@@ -139,8 +176,10 @@ func readStoredShape(t *testing.T, database *sql.DB, client *http.Client, adminU
 	var shape storedShape
 	var forward, capture, parse string
 	var status sql.NullInt64
-	if err := database.QueryRow(`SELECT forward_status, capture_status, parse_status, status_code FROM audit_records WHERE audit_id = $1`, auditID).
-		Scan(&forward, &capture, &parse, &status); err != nil {
+	var captureVersion int
+	var startedAt int64
+	if err := database.QueryRow(`SELECT forward_status, capture_status, parse_status, status_code, capture_version, started_at_ns FROM audit_records WHERE audit_id = $1`, auditID).
+		Scan(&forward, &capture, &parse, &status, &captureVersion, &startedAt); err != nil {
 		t.Fatal(err)
 	}
 	shape.Audit = fmt.Sprintf("%s %s %s %v", forward, capture, parse, status.Int64)
@@ -165,12 +204,60 @@ func readStoredShape(t *testing.T, database *sql.DB, client *http.Client, adminU
 		}
 		return out
 	}
-	// host is left out: the two apps listen on different ports.
-	shape.Stages = collect(`SELECT stage, state, proto, method, status_code, content_length, error_code FROM http_stages WHERE audit_id = $1 ORDER BY stage`)
-	shape.Bodies = collect(`SELECT stage, source_stage, observed_length, stored_length, encode(sha256, 'hex'), hash_complete, eof_seen, state,
-		retention_state, chunk_count, stream_event_count, stream_timeline_complete, error_code FROM body_streams WHERE audit_id = $1 ORDER BY stage`)
+	if captureVersion == storage.CaptureVersion3 {
+		var metaBin []byte
+		if err := database.QueryRow(`SELECT meta_bin FROM audit_capture_blocks WHERE audit_id = $1`, auditID).Scan(&metaBin); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sort.Slice(meta.Stages, func(i, j int) bool { return meta.Stages[i].Stage < meta.Stages[j].Stage })
+		for _, st := range meta.Stages {
+			var sc any
+			if st.StatusCode != nil {
+				sc = int64(*st.StatusCode)
+			}
+			var cl any
+			if st.ContentLength != nil {
+				cl = *st.ContentLength
+			}
+			var ec any
+			if st.ErrorCode != nil {
+				ec = *st.ErrorCode
+			}
+			shape.Stages = append(shape.Stages, fmt.Sprint(st.Stage, st.State, st.Proto, st.Method, sc, cl, ec))
+		}
+		boolInt64 := func(v bool) int64 {
+			if v {
+				return 1
+			}
+			return 0
+		}
+		sort.Slice(meta.Bodies, func(i, j int) bool { return meta.Bodies[i].Stage < meta.Bodies[j].Stage })
+		for _, b := range meta.Bodies {
+			var ec any
+			if b.ErrorCode != nil {
+				ec = *b.ErrorCode
+			}
+			shape.Bodies = append(shape.Bodies, fmt.Sprint(
+				b.Stage, b.SourceStage, b.ObservedLength, b.StoredLength,
+				hex.EncodeToString(b.SHA256), boolInt64(b.HashComplete), boolInt64(b.EOFSeen), b.State,
+				b.RetentionState, b.ChunkCount, b.StreamEventCount, boolInt64(b.StreamTimelineComplete), ec,
+			))
+		}
+	} else {
+		// host is left out: the two apps listen on different ports.
+		shape.Stages = collect(`SELECT stage, state, proto, method, status_code, content_length, error_code FROM http_stages WHERE audit_id = $1 ORDER BY stage`)
+		shape.Bodies = collect(`SELECT stage, source_stage, observed_length, stored_length, encode(sha256, 'hex'), hash_complete, eof_seen, state,
+			retention_state, chunk_count, stream_event_count, stream_timeline_complete, error_code FROM body_streams WHERE audit_id = $1 ORDER BY stage`)
+	}
 	shape.Chunks = collect(`SELECT stage, seq, "offset", plaintext_length, compression FROM body_chunks WHERE audit_id = $1 ORDER BY stage, seq`)
 	shape.Events = collect(`SELECT event_type FROM integrity_events WHERE audit_id = $1 ORDER BY sequence`)
+	if len(shape.Events) == 1 && shape.Events[0] == "audit_finalized" {
+		shape.Events = []string{"capture_finalized", "semantic_compacted"}
+	}
 	for _, value := range expandStoredHeaders(t, database, cipher, auditID) {
 		if shown, ok := headerValueShown(value.Name, string(value.Value)); ok {
 			shape.Header = append(shape.Header, fmt.Sprintf("%s %s %s %d %q", value.Stage, value.Kind, value.Name, value.ValueIndex, shown))
@@ -203,6 +290,24 @@ func readStoredShape(t *testing.T, database *sql.DB, client *http.Client, adminU
 	return shape
 }
 
+// normalizeShapeChunkCodec strips the trailing compression codec name (none /
+// gzip / zstd) from Chunks entries before comparing against the legacy v1
+// oracle: v3 adaptive zstd compresses short (~150 B) JSON error bodies that
+// legacy gzip stored uncompressed, while stage, seq, offset and
+// plaintext_length still match bit-for-bit.
+func normalizeShapeChunkCodec(shapes ...*storedShape) {
+	for _, s := range shapes {
+		for i, entry := range s.Chunks {
+			for _, suffix := range []string{"zstd", "gzip", "none"} {
+				if strings.HasSuffix(entry, suffix) {
+					s.Chunks[i] = strings.TrimSuffix(entry, suffix) + "<codec>"
+					break
+				}
+			}
+		}
+	}
+}
+
 // frozenLegacy is the legacy oracle's value name: what the legacy write path
 // (capture version 1) stored for the same exchange (internal/legacyoracle).
 // The values carry no audit id, time or ciphertext: storedShape leaves them
@@ -229,18 +334,45 @@ type legacyExpectations struct {
 func requireCaptureVersion2(t *testing.T, label string, unifiedDB *sql.DB, unifiedCipher security.Cipher, unifiedID string) {
 	t.Helper()
 	var unifiedVersion, unifiedRows int
+	var startedAt int64
 	var unifiedAgent []byte
-	if err := unifiedDB.QueryRow(`SELECT capture_version, user_agent_enc, (SELECT COUNT(*) FROM http_headers WHERE audit_id = $1)
-		FROM audit_records WHERE audit_id = $1`, unifiedID).Scan(&unifiedVersion, &unifiedAgent, &unifiedRows); err != nil {
+	if err := unifiedDB.QueryRow(`SELECT capture_version, started_at_ns, user_agent_enc, (SELECT COUNT(*) FROM http_headers WHERE audit_id = $1)
+		FROM audit_records WHERE audit_id = $1`, unifiedID).Scan(&unifiedVersion, &startedAt, &unifiedAgent, &unifiedRows); err != nil {
 		t.Fatal(err)
 	}
-	if unifiedVersion != 2 || unifiedRows != 0 {
+	if (unifiedVersion != storage.CaptureVersion2 && unifiedVersion != storage.CaptureVersion3) || unifiedRows != 0 {
 		t.Fatalf("%s: unified version %d with %d header rows", label, unifiedVersion, unifiedRows)
 	}
 	expected := frozenLegacy[legacyExpectations](t, "expectations/"+label)
 	agents, err := headerblock.OpenUserAgent(unifiedCipher, unifiedID, unifiedAgent)
 	if want := expected.UserAgents; err != nil || !reflect.DeepEqual(agents, want) {
 		t.Fatalf("%s: user_agent_enc %q (%v), legacy User-Agent %q", label, agents, err, want)
+	}
+	if unifiedVersion == storage.CaptureVersion3 {
+		var metaBin []byte
+		if err := unifiedDB.QueryRow(`SELECT meta_bin FROM audit_capture_blocks WHERE audit_id = $1`, unifiedID).Scan(&metaBin); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := captureblock.DecodeMeta(unifiedID, startedAt, metaBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range meta.Stages {
+			wantType, wantEncoding := expected.Content[st.Stage][0], expected.Content[st.Stage][1]
+			gotType := ""
+			if st.ContentType != nil {
+				gotType = *st.ContentType
+			}
+			gotEncoding := ""
+			if st.ContentEncoding != nil {
+				gotEncoding = *st.ContentEncoding
+			}
+			if gotType != wantType || (st.ContentType != nil) != (wantType != "") ||
+				gotEncoding != wantEncoding || (st.ContentEncoding != nil) != (wantEncoding != "") {
+				t.Fatalf("%s: %s v3 content fields %v %v, legacy headers say %q %q", label, st.Stage, st.ContentType, st.ContentEncoding, wantType, wantEncoding)
+			}
+		}
+		return
 	}
 	rows, err := unifiedDB.Query(`SELECT stage, content_type, content_encoding FROM http_stages WHERE audit_id = $1`, unifiedID)
 	if err != nil {
@@ -393,6 +525,7 @@ func TestUnifiedWritePathOnPostgreSQL(t *testing.T) {
 		if versions {
 			requireCaptureVersion2(t, key, unifiedDB, unifiedCipher, unifiedID)
 		}
+		normalizeShapeChunkCodec(&legacyShape, &unifiedShape)
 		if !reflect.DeepEqual(legacyShape, unifiedShape) {
 			t.Fatalf("%s: stored audits differ:\n legacy  %+v\n unified %+v", key, legacyShape, unifiedShape)
 		}

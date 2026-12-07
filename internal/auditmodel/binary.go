@@ -3,6 +3,7 @@ package auditmodel
 import (
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -35,18 +36,23 @@ func newBinaryAccumulator() *binaryAccumulator {
 }
 
 func (accumulator *binaryAccumulator) transform(value any) (transformResult, error) {
-	return accumulator.transformAt(value, "")
+	result, _, err := accumulator.transformAt(value, "")
+	return result, err
 }
 
-func (accumulator *binaryAccumulator) transformAt(value any, pointer string) (transformResult, error) {
+func (accumulator *binaryAccumulator) transformAt(value any, pointer string) (transformResult, bool, error) {
 	switch typed := value.(type) {
 	case string:
+		// Fast reject: avoid parseDataURL unless string starts with "data:" (case-insensitive).
+		if len(typed) < 5 || (typed[0] != 'd' && typed[0] != 'D') {
+			return transformResult{Value: typed}, false, nil
+		}
 		candidate, marker, ok, err := parseDataURL(typed)
 		if err != nil {
-			return transformResult{}, err
+			return transformResult{}, false, err
 		}
 		if !ok {
-			return transformResult{Value: typed}, nil
+			return transformResult{Value: typed}, false, nil
 		}
 		accumulator.add(candidate)
 		return transformResult{
@@ -58,73 +64,123 @@ func (accumulator *binaryAccumulator) transformAt(value any, pointer string) (tr
 				Encoding:    "data_url",
 				Header:      marker[BinaryMarkerKey].(map[string]any)["header"].(string),
 			}},
-		}, nil
+		}, true, nil
 	case []any:
-		result := transformResult{Value: make([]any, len(typed))}
-		output := result.Value.([]any)
+		var output []any
+		var result transformResult
+		changed := false
 		for index, child := range typed {
-			transformed, err := accumulator.transformAt(child, pointer+"/"+fmt.Sprintf("%d", index))
+			transformed, childChanged, err := accumulator.transformAt(child, pointer+"/"+strconv.Itoa(index))
 			if err != nil {
-				return transformResult{}, err
+				return transformResult{}, false, err
 			}
-			output[index] = transformed.Value
-			result.BinaryRefs = append(result.BinaryRefs, transformed.BinaryRefs...)
-			result.ExternalRefs = append(result.ExternalRefs, transformed.ExternalRefs...)
+			if childChanged {
+				if !changed {
+					changed = true
+					output = make([]any, len(typed))
+					copy(output[:index], typed[:index])
+				}
+				output[index] = transformed.Value
+			} else if changed {
+				output[index] = child
+			}
+			if len(transformed.BinaryRefs) > 0 {
+				result.BinaryRefs = append(result.BinaryRefs, transformed.BinaryRefs...)
+			}
+			if len(transformed.ExternalRefs) > 0 {
+				result.ExternalRefs = append(result.ExternalRefs, transformed.ExternalRefs...)
+			}
 		}
-		return result, nil
+		if changed {
+			result.Value = output
+		} else {
+			result.Value = typed
+		}
+		return result, changed, nil
 	case map[string]any:
-		result := transformResult{Value: make(map[string]any, len(typed))}
-		output := result.Value.(map[string]any)
-		for key, child := range typed {
-			childPointer := pointer + "/" + escapePointer(key)
-			if text, ok := child.(string); ok && isExternalReferenceKey(key) && text != "" {
-				result.ExternalRefs = append(result.ExternalRefs, plainExternalReference{
-					JSONPointer: childPointer,
-					Kind:        key,
-					Value:       text,
-				})
+		var output map[string]any
+		var result transformResult
+		changed := false
+		copyMap := func() {
+			if changed {
+				return
 			}
-			if text, ok := child.(string); ok && accumulator.inlineDataParts && key == "data" && isInlineDataObject(pointer) {
-				if candidate, marker, extracted := parseInlineDataPart(typed, text); extracted {
-					accumulator.add(candidate)
-					output[key] = marker
-					result.BinaryRefs = append(result.BinaryRefs, BinaryReference{
-						JSONPointer: childPointer,
-						BinaryHash:  append([]byte(nil), candidate.Hash...),
-						MediaType:   candidate.MediaType,
-						Encoding:    "base64",
-					})
-					continue
-				}
+			changed = true
+			output = make(map[string]any, len(typed))
+			for k, v := range typed {
+				output[k] = v
 			}
-			if text, ok := child.(string); ok && !accumulator.skipInlineFileData && isInlineFileData(typed, key) {
-				candidate, marker, decoded, err := parseInlineFileData(typed, text)
-				if err != nil {
-					return transformResult{}, err
-				}
-				if decoded {
-					accumulator.add(candidate)
-					output[key] = marker
-					result.BinaryRefs = append(result.BinaryRefs, BinaryReference{
-						JSONPointer: childPointer,
-						BinaryHash:  append([]byte(nil), candidate.Hash...),
-						MediaType:   candidate.MediaType,
-						Encoding:    "base64",
-					})
-					continue
-				}
-			}
-			transformed, err := accumulator.transformAt(child, childPointer)
-			if err != nil {
-				return transformResult{}, err
-			}
-			output[key] = transformed.Value
-			result.BinaryRefs = append(result.BinaryRefs, transformed.BinaryRefs...)
-			result.ExternalRefs = append(result.ExternalRefs, transformed.ExternalRefs...)
 		}
-		return result, nil
+		for key, child := range typed {
+			if text, ok := child.(string); ok {
+				if isExternalReferenceKey(key) && text != "" {
+					childPointer := pointer + "/" + escapePointer(key)
+					result.ExternalRefs = append(result.ExternalRefs, plainExternalReference{
+						JSONPointer: childPointer,
+						Kind:        key,
+						Value:       text,
+					})
+				}
+				if accumulator.inlineDataParts && key == "data" && isInlineDataObject(pointer) {
+					if candidate, marker, extracted := parseInlineDataPart(typed, text); extracted {
+						copyMap()
+						accumulator.add(candidate)
+						output[key] = marker
+						result.BinaryRefs = append(result.BinaryRefs, BinaryReference{
+							JSONPointer: pointer + "/" + escapePointer(key),
+							BinaryHash:  append([]byte(nil), candidate.Hash...),
+							MediaType:   candidate.MediaType,
+							Encoding:    "base64",
+						})
+						continue
+					}
+				}
+				if !accumulator.skipInlineFileData && isInlineFileData(typed, key) {
+					candidate, marker, decoded, err := parseInlineFileData(typed, text)
+					if err != nil {
+						return transformResult{}, false, err
+					}
+					if decoded {
+						copyMap()
+						accumulator.add(candidate)
+						output[key] = marker
+						result.BinaryRefs = append(result.BinaryRefs, BinaryReference{
+							JSONPointer: pointer + "/" + escapePointer(key),
+							BinaryHash:  append([]byte(nil), candidate.Hash...),
+							MediaType:   candidate.MediaType,
+							Encoding:    "base64",
+						})
+						continue
+					}
+				}
+				if len(text) < 5 || (text[0] != 'd' && text[0] != 'D') {
+					continue
+				}
+			}
+			childPointer := pointer + "/" + escapePointer(key)
+			transformed, childChanged, err := accumulator.transformAt(child, childPointer)
+			if err != nil {
+				return transformResult{}, false, err
+			}
+			if childChanged {
+				copyMap()
+				output[key] = transformed.Value
+			}
+			if len(transformed.BinaryRefs) > 0 {
+				result.BinaryRefs = append(result.BinaryRefs, transformed.BinaryRefs...)
+			}
+			if len(transformed.ExternalRefs) > 0 {
+				result.ExternalRefs = append(result.ExternalRefs, transformed.ExternalRefs...)
+			}
+		}
+		if changed {
+			result.Value = output
+		} else {
+			result.Value = typed
+		}
+		return result, changed, nil
 	default:
-		return transformResult{Value: typed}, nil
+		return transformResult{Value: typed}, false, nil
 	}
 }
 

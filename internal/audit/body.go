@@ -19,6 +19,7 @@ import (
 
 type bodyCapture struct {
 	digest         hash.Hash
+	digestLazy     bool
 	persisted      bool
 	sourceStage    string
 	observedLength int64
@@ -281,7 +282,9 @@ func (session *Session) observeBodyLocked(stage *stageCapture, body *bodyCapture
 	if len(data) == 0 {
 		return
 	}
-	_, _ = body.digest.Write(data)
+	if !body.digestLazy {
+		_, _ = body.digest.Write(data)
+	}
 	observedAtNS := session.now().UnixNano()
 	if body.firstAtNS == 0 {
 		body.firstAtNS = observedAtNS
@@ -336,6 +339,9 @@ func (session *Session) sealChunkLocked(stage *stageCapture, sequence, offset in
 }
 
 func (session *Session) encodeBodyLocked(plaintext []byte, contentType string) (string, []byte, error) {
+	if session.manager != nil && session.manager.supportsZSTD {
+		return bodycodec.EncodeAdaptiveTyped(plaintext, contentType)
+	}
 	if session.bodyEncoder == nil {
 		session.bodyEncoder = &bodycodec.Encoder{}
 	}

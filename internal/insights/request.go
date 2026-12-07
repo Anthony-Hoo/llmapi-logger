@@ -46,16 +46,19 @@ type itemSpec struct {
 }
 
 func parseRequest(input Input, vocab *Vocabulary) (*parsedRequest, error) {
-	if len(bytes.TrimSpace(input.Request)) == 0 {
-		return nil, errors.New("insights: empty request body")
-	}
-	value, err := decodeJSON(input.Request)
-	if err != nil {
-		return nil, errors.New("insights: request is not valid JSON")
-	}
-	root := asMap(value)
+	root := input.RequestRoot
 	if root == nil {
-		return nil, errors.New("insights: request is not a JSON object")
+		if len(bytes.TrimSpace(input.Request)) == 0 {
+			return nil, errors.New("insights: empty request body")
+		}
+		value, err := decodeJSON(input.Request)
+		if err != nil {
+			return nil, errors.New("insights: request is not valid JSON")
+		}
+		root = asMap(value)
+		if root == nil {
+			return nil, errors.New("insights: request is not a JSON object")
+		}
 	}
 	builder := &builder{vocab: vocab, callNames: map[string]string{}}
 	var toolsValue any

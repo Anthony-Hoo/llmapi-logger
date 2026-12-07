@@ -31,7 +31,14 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 		SkipInlineFileData: true,
 	}
 	if input.Request.Present {
-		root, err := decodeRoot(input.Request.Data, "request")
+		var root map[string]any
+		var err error
+		if result.Exchange != nil && result.Exchange.RequestRoot != nil {
+			root = result.Exchange.RequestRoot
+			err = auditmodel.CheckReservedMarkers(root)
+		} else {
+			root, err = decodeRoot(input.Request.Data, "request")
+		}
 		if err != nil {
 			return auditmodel.Turn{}, err
 		}
@@ -48,13 +55,24 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 	if input.Response.Present {
 		var response normalizedSide
 		if base.LooksLikeSSE(input.Response.ContentType, input.Response.Data) {
-			normalized, err := normalizeStreamResponse(input.Response.Data, result)
+			var cached *cachedStream
+			if result.Exchange != nil {
+				cached, _ = result.Exchange.StreamState.(*cachedStream)
+			}
+			normalized, err := normalizeStreamResponse(input.Response.Data, result, cached)
 			if err != nil {
 				return auditmodel.Turn{}, err
 			}
 			response = normalized
 		} else {
-			root, err := decodeRoot(input.Response.Data, "response")
+			var root map[string]any
+			var err error
+			if result.Exchange != nil && result.Exchange.ResponseRoot != nil {
+				root = result.Exchange.ResponseRoot
+				err = auditmodel.CheckReservedMarkers(root)
+			} else {
+				root, err = decodeRoot(input.Response.Data, "response")
+			}
 			if err != nil {
 				return auditmodel.Turn{}, err
 			}
@@ -109,14 +127,8 @@ func decodeRoot(data []byte, side string) (map[string]any, error) {
 // sequence prefixes, and a system prompt shared by unrelated sessions of one
 // client must not count as common history.
 func normalizeRequest(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	values, exists := envelope[auditmodel.SlotMessages]
 	if !exists {
 		return normalizedSide{}, errors.New("anthropic normalizer: request has no messages")
@@ -145,18 +157,26 @@ func normalizeRequest(root map[string]any) (normalizedSide, error) {
 			items = append(items, auditmodel.Item{Slot: auditmodel.SlotSystem, Kind: "system", Value: system})
 		}
 	}
+	if tools, ok := envelope[auditmodel.SlotTools].([]any); ok && len(tools) > 0 {
+		delete(envelope, auditmodel.SlotTools)
+		for _, tool := range tools {
+			items = append(items, auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tool", Value: tool})
+		}
+		switch layout {
+		case auditmodel.LayoutAnthropicMessagesRequestSystemSingle:
+			layout = auditmodel.LayoutAnthropicMessagesRequestSystemSingleTools
+		case auditmodel.LayoutAnthropicMessagesRequestSystemArray:
+			layout = auditmodel.LayoutAnthropicMessagesRequestSystemArrayTools
+		default:
+			layout = auditmodel.LayoutAnthropicMessagesRequestSystemNoneTools
+		}
+	}
 	return normalizedSide{layout: layout, envelope: envelope, items: items, original: original}, nil
 }
 
 func normalizeJSONResponse(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	items := make([]auditmodel.Item, 0)
 	// An error body has no content array and is kept whole in the envelope.
 	if blocks, ok := envelope[auditmodel.SlotContent].([]any); ok {
@@ -175,12 +195,22 @@ func normalizeJSONResponse(root map[string]any) (normalizedSide, error) {
 // answer has without streaming, signatures and citations included) and the
 // residue: whatever the events carry that the folded body does not. The summary keeps
 // the cache-aware usage and the stop reason for the insights backfill.
-func normalizeStreamResponse(data []byte, result base.Result) (normalizedSide, error) {
-	events, _ := base.DecodeSSEWithStatus(data)
+func normalizeStreamResponse(data []byte, result base.Result, cached *cachedStream) (normalizedSide, error) {
+	var events []base.SSEEvent
+	var fold streamFold
+	if cached != nil {
+		events = cached.events
+		fold = cached.fold
+	} else {
+		events, _ = base.DecodeSSEWithStatus(data)
+		if len(events) == 0 {
+			return normalizedSide{}, errEmptyStream
+		}
+		fold = foldStream(events)
+	}
 	if len(events) == 0 {
 		return normalizedSide{}, errEmptyStream
 	}
-	fold := foldStream(events)
 	if fold.problem != nil {
 		return normalizedSide{}, fold.problem
 	}
@@ -210,16 +240,14 @@ func normalizeStreamResponse(data []byte, result base.Result) (normalizedSide, e
 	if err != nil {
 		return normalizedSide{}, err
 	}
-	original, err := cloneMap(fields)
+	baseFields, err := cloneMap(fields)
 	if err != nil {
 		return normalizedSide{}, err
 	}
+	original := auditmodel.ShallowCloneMap(baseFields)
 	original[auditmodel.SlotAggregate] = split.original
-	fields[auditmodel.SlotAggregate] = split.envelope
-	envelope, err := cloneMap(fields)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	envelope := baseFields
+	envelope[auditmodel.SlotAggregate] = split.envelope
 	return normalizedSide{layout: auditmodel.LayoutAnthropicStreamResponse, envelope: envelope, items: split.items, original: original}, nil
 }
 

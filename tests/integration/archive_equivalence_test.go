@@ -14,6 +14,7 @@ import (
 
 	"llmapi-logger/internal/archivecli"
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/conversation"
 	"llmapi-logger/internal/headerblock"
 	"llmapi-logger/internal/protofixture"
@@ -284,6 +285,19 @@ func TestArchiveReadEquivalenceOldRows(t *testing.T) {
   (SELECT COUNT(*) FROM body_streams WHERE audit_id = $1 AND retention_state = 'full'),
   (SELECT COUNT(*) FROM parsed_results WHERE audit_id = $1 AND parsed_json_enc IS NOT NULL)`, id).Scan(&turns, &full, &parsed); err != nil {
 			t.Fatal(err)
+		}
+		if full == 0 {
+			var started int64
+			var metaBin []byte
+			if err := rig.db.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, id).Scan(&started, &metaBin); err == nil {
+				if meta, decErr := captureblock.DecodeMeta(id, started, metaBin); decErr == nil {
+					for _, b := range meta.Bodies {
+						if b.RetentionState == storage.RetentionFull {
+							full++
+						}
+					}
+				}
+			}
 		}
 		if turns != 0 || full != 4 || parsed != 1 {
 			t.Fatalf("%s: %d turns, %d full stages, %d parsed json", id, turns, full, parsed)

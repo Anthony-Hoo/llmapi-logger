@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"llmapi-logger/internal/bodycodec"
 	"llmapi-logger/internal/security"
 )
 
@@ -43,13 +44,28 @@ func sealBinaryWithEncoder(cipher security.Cipher, encoder *contentEncoder, cand
 	compression := CompressionNone
 	encoded := candidate.Data
 	if shouldCompressBinary(candidate.MediaType, candidate.Data) {
-		compressed, err := encoder.gzipBytes(candidate.Data)
-		if err != nil {
-			return BinaryObject{}, err
-		}
-		if worthwhileCompression(len(candidate.Data), len(compressed)) {
-			compression = CompressionGZIP
-			encoded = compressed
+		if encoder != nil && encoder.legacyGZIP {
+			compressed, err := encoder.gzipBytes(candidate.Data)
+			if err != nil {
+				return BinaryObject{}, err
+			}
+			if worthwhileCompression(len(candidate.Data), len(compressed)) {
+				compression = CompressionGZIP
+				encoded = compressed
+				defer clear(compressed)
+			} else {
+				clear(compressed)
+			}
+		} else {
+			comp, compressed, err := bodycodec.EncodeAdaptive(candidate.Data)
+			if err != nil {
+				return BinaryObject{}, err
+			}
+			if comp != CompressionNone {
+				compression = comp
+				encoded = compressed
+				defer clear(compressed)
+			}
 		}
 	}
 	aad, err := security.AAD("binary_object", hashHex(candidate.Hash), compression)
@@ -79,13 +95,13 @@ func compressContent(plaintext []byte) (string, []byte, error) {
 	return encoder.compress(plaintext)
 }
 
-// contentEncoder reuses compressor allocations within a single Prepare call.
-// It is intentionally not a global pool: gzip.Reset does not erase flate's
-// private plaintext history. The writer is detached and discarded at request
-// completion, limiting that residency to this operation's lifetime plus GC.
-// Reset prevents cross-object dictionary reuse; it is not secure zeroization.
-// An encoder has one owner and must never be used concurrently.
-type contentEncoder struct{ writer *gzip.Writer }
+// contentEncoder compresses canonical JSON content objects using pooled
+// stateless zstd with the frozen LLM JSON dictionary (zstd_j1). When
+// legacyGZIP is set, it falls back to gzip/none for legacy SQLite stores.
+type contentEncoder struct {
+	writer     *gzip.Writer
+	legacyGZIP bool
+}
 
 func (encoder *contentEncoder) release() {
 	if encoder.writer != nil {
@@ -95,18 +111,21 @@ func (encoder *contentEncoder) release() {
 }
 
 func (encoder *contentEncoder) compress(plaintext []byte) (string, []byte, error) {
-	if len(plaintext) < 128 {
-		return CompressionNone, append([]byte(nil), plaintext...), nil
+	if encoder.legacyGZIP {
+		if len(plaintext) < 128 {
+			return CompressionNone, append([]byte(nil), plaintext...), nil
+		}
+		compressed, err := encoder.gzipBytes(plaintext)
+		if err != nil {
+			return "", nil, err
+		}
+		if !worthwhileCompression(len(plaintext), len(compressed)) {
+			clear(compressed)
+			return CompressionNone, append([]byte(nil), plaintext...), nil
+		}
+		return CompressionGZIP, compressed, nil
 	}
-	compressed, err := encoder.gzipBytes(plaintext)
-	if err != nil {
-		return "", nil, err
-	}
-	if !worthwhileCompression(len(plaintext), len(compressed)) {
-		clear(compressed)
-		return CompressionNone, append([]byte(nil), plaintext...), nil
-	}
-	return CompressionGZIP, compressed, nil
+	return bodycodec.EncodeAdaptiveWithDict(plaintext, bodycodec.CompressionZSTDJ1)
 }
 
 func gzipBytes(plaintext []byte) ([]byte, error) {
@@ -159,6 +178,7 @@ func alreadyCompressedMagic(data []byte) bool {
 		bytes.HasPrefix(data, []byte("GIF89a")) ||
 		bytes.HasPrefix(data, []byte("PK\x03\x04")) ||
 		bytes.HasPrefix(data, []byte("\x1f\x8b")) ||
+		bytes.HasPrefix(data, []byte("\x28\xb5\x2f\xfd")) ||
 		bytes.HasPrefix(data, []byte("%PDF-")) ||
 		len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
 }
@@ -257,6 +277,15 @@ func (decoder *contentDecoder) decompress(compression string, encoded []byte, ex
 	switch compression {
 	case CompressionNone:
 		return append([]byte(nil), encoded...), nil
+	case CompressionZSTD, CompressionZSTDH1, CompressionZSTDJ1:
+		if expectedLength < 0 || expectedLength > int64(int(^uint(0)>>1)) {
+			return nil, ErrIntegrity
+		}
+		plaintext, err := bodycodec.Decode(encoded, compression, int(expectedLength))
+		if err != nil {
+			return nil, ErrIntegrity
+		}
+		return plaintext, nil
 	case CompressionGZIP:
 		var err error
 		if decoder.reader == nil {
@@ -297,45 +326,57 @@ func errorsJoin(values ...error) error {
 
 // verify compares a stored stream against the already hashed canonical bytes.
 // This is a complete byte comparison, not a metadata-only cache hit. Reading
-// through EOF also validates gzip's checksum and rejects trailing plaintext.
+// through EOF also validates checksums and rejects trailing plaintext.
 func (decoder *contentDecoder) verify(compression string, encoded, expected []byte) error {
-	if compression == CompressionNone {
+	switch compression {
+	case CompressionNone:
 		if !bytes.Equal(encoded, expected) {
 			return ErrIntegrity
 		}
 		return nil
-	}
-	if compression != CompressionGZIP {
-		return ErrIntegrity
-	}
-	var err error
-	if decoder.reader == nil {
-		decoder.reader, err = gzip.NewReader(bytes.NewReader(encoded))
-	} else {
-		err = decoder.reader.Reset(bytes.NewReader(encoded))
-	}
-	if err != nil {
-		return ErrIntegrity
-	}
-	if decoder.verifyBuffer == nil {
-		decoder.verifyBuffer = make([]byte, 32*1024)
-	}
-	defer clear(decoder.verifyBuffer)
-	offset := 0
-	for {
-		n, readErr := decoder.reader.Read(decoder.verifyBuffer)
-		if n > len(expected)-offset || !bytes.Equal(decoder.verifyBuffer[:n], expected[offset:offset+n]) {
-			_ = decoder.reader.Close()
+	case CompressionZSTD, CompressionZSTDH1, CompressionZSTDJ1:
+		decoded, err := bodycodec.Decode(encoded, compression, len(expected))
+		if err != nil {
 			return ErrIntegrity
 		}
-		offset += n
-		if readErr != nil {
-			closeErr := decoder.reader.Close()
-			if readErr != io.EOF || closeErr != nil || offset != len(expected) {
+		equal := bytes.Equal(decoded, expected)
+		clear(decoded)
+		if !equal {
+			return ErrIntegrity
+		}
+		return nil
+	case CompressionGZIP:
+		var err error
+		if decoder.reader == nil {
+			decoder.reader, err = gzip.NewReader(bytes.NewReader(encoded))
+		} else {
+			err = decoder.reader.Reset(bytes.NewReader(encoded))
+		}
+		if err != nil {
+			return ErrIntegrity
+		}
+		if decoder.verifyBuffer == nil {
+			decoder.verifyBuffer = make([]byte, 32*1024)
+		}
+		defer clear(decoder.verifyBuffer)
+		offset := 0
+		for {
+			n, readErr := decoder.reader.Read(decoder.verifyBuffer)
+			if n > len(expected)-offset || !bytes.Equal(decoder.verifyBuffer[:n], expected[offset:offset+n]) {
+				_ = decoder.reader.Close()
 				return ErrIntegrity
 			}
-			return nil
+			offset += n
+			if readErr != nil {
+				closeErr := decoder.reader.Close()
+				if readErr != io.EOF || closeErr != nil || offset != len(expected) {
+					return ErrIntegrity
+				}
+				return nil
+			}
 		}
+	default:
+		return ErrIntegrity
 	}
 }
 

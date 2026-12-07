@@ -125,6 +125,9 @@ func deleteAuditBatch(transaction dbTransaction, auditIDs []string) error {
 	if err := deleteTurnsLeafFirst(transaction, turnIDs); err != nil {
 		return err
 	}
+	if err := applyV3RefCountDeltas(transaction, candidates.V3RefDecrements); err != nil {
+		return err
+	}
 	// audit_analysis rows cascade with their audits; read the detail roots
 	// first so only those chains are pruned afterwards.
 	detailRoots, err := selectAnalysisDetailRoots(transaction, auditIDs)
@@ -160,6 +163,7 @@ func deleteAuditBatch(transaction dbTransaction, auditIDs []string) error {
 type retentionObjectCandidates struct {
 	ConversationIDs []string
 	ContentHashes   [][]byte
+	V3RefDecrements map[[32]byte]int32
 }
 
 // gcBatchSize bounds the bind parameters of one candidate or prune statement.
@@ -178,19 +182,37 @@ func selectRetentionObjectCandidates(transaction dbTransaction, expiredTurnIDs [
 		return candidates, err
 	}
 	err = forEachBatch(stringsToAny(expiredTurnIDs), func(arguments []any) error {
-		rows, err := transaction.Query(`SELECT conversation_id, request_envelope_hash, response_envelope_hash FROM turns WHERE turn_id IN (`+placeholders(len(arguments))+`)`, arguments...)
+		rows, err := transaction.Query(`
+SELECT conversation_id, request_envelope_hash, response_envelope_hash,
+       refs_bin, (response_envelope_enc IS NOT NULL)
+FROM turns
+WHERE turn_id IN (`+placeholders(len(arguments))+`)`, arguments...)
 		if err != nil {
 			return fmt.Errorf("postgres writer: select retention turn references: %w", err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var conversationID string
-			var requestEnvelope, responseEnvelope []byte
-			if err := rows.Scan(&conversationID, &requestEnvelope, &responseEnvelope); err != nil {
+			var requestEnvelope, responseEnvelope, refsBin []byte
+			var inlineResp bool
+			if err := rows.Scan(&conversationID, &requestEnvelope, &responseEnvelope, &refsBin, &inlineResp); err != nil {
 				return fmt.Errorf("postgres writer: scan retention turn references: %w", err)
 			}
 			candidates.ConversationIDs = append(candidates.ConversationIDs, conversationID)
 			candidates.ContentHashes = append(candidates.ContentHashes, requestEnvelope, responseEnvelope)
+			if len(refsBin) > 0 {
+				counts, err := v3TurnObjectRefCounts(requestEnvelope, responseEnvelope, inlineResp, refsBin)
+				if err != nil {
+					return fmt.Errorf("postgres writer: decode expired v3 turn refs_bin: %w", err)
+				}
+				if candidates.V3RefDecrements == nil {
+					candidates.V3RefDecrements = make(map[[32]byte]int32, len(counts))
+				}
+				for h, d := range counts {
+					candidates.V3RefDecrements[h] -= d
+					candidates.ContentHashes = append(candidates.ContentHashes, cloneBytes(h[:]))
+				}
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("postgres writer: iterate retention turn references: %w", err)
@@ -199,6 +221,30 @@ func selectRetentionObjectCandidates(transaction dbTransaction, expiredTurnIDs [
 	})
 	if err != nil {
 		return candidates, err
+	}
+	if len(childTurnIDs) > 0 {
+		err = forEachBatch(stringsToAny(childTurnIDs), func(arguments []any) error {
+			rows, err := transaction.Query(`SELECT refs_bin FROM turns WHERE refs_bin IS NOT NULL AND turn_id IN (`+placeholders(len(arguments))+`)`, arguments...)
+			if err != nil {
+				return fmt.Errorf("postgres writer: select retention child refs_bin: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var refsBin []byte
+				if err := rows.Scan(&refsBin); err != nil {
+					return err
+				}
+				hashes, err := auditmodel.RefsBinObjectHashes(refsBin)
+				if err != nil {
+					return err
+				}
+				candidates.ContentHashes = append(candidates.ContentHashes, hashes...)
+			}
+			return rows.Err()
+		})
+		if err != nil {
+			return candidates, err
+		}
 	}
 	opTurnIDs := append(append([]string(nil), expiredTurnIDs...), childTurnIDs...)
 	opHashes, err := queryColumn[[]byte](transaction, stringsToAny(opTurnIDs), `SELECT object_hash FROM turn_context_ops WHERE object_hash IS NOT NULL AND turn_id IN (%s)`, "select retention context op objects")
@@ -212,6 +258,21 @@ func selectRetentionObjectCandidates(transaction dbTransaction, expiredTurnIDs [
 	candidates.ConversationIDs = distinctStrings(candidates.ConversationIDs)
 	candidates.ContentHashes = distinctHashes(append(append(candidates.ContentHashes, opHashes...), itemHashes...))
 	return candidates, nil
+}
+
+func applyV3RefCountDeltas(transaction dbTransaction, deltas map[[32]byte]int32) error {
+	for h, delta := range deltas {
+		if delta == 0 {
+			continue
+		}
+		if _, err := transaction.Exec(`
+UPDATE content_objects
+SET v3_ref_count = GREATEST(0, v3_ref_count + $1)
+WHERE object_hash = $2`, delta, h[:]); err != nil {
+			return fmt.Errorf("postgres writer: update v3_ref_count: %w", err)
+		}
+	}
+	return nil
 }
 
 // forEachBatch calls run with consecutive slices of at most gcBatchSize
@@ -318,8 +379,12 @@ ORDER BY created_at_ns, turn_id`, arguments...)
 }
 
 type retentionCheckpoint struct {
-	TurnID string
-	Refs   []auditmodel.ObjectRef
+	TurnID     string
+	Refs       []auditmodel.ObjectRef
+	ReqEnvHash []byte
+	RespEnvHash []byte
+	InlineResp bool
+	OldRefsBin []byte
 }
 
 func checkpointRetainedChildren(transaction dbTransaction, expiredTurnIDs []string) error {
@@ -328,7 +393,8 @@ func checkpointRetainedChildren(transaction dbTransaction, expiredTurnIDs []stri
 	}
 	arguments := stringsToAny(expiredTurnIDs)
 	rows, err := transaction.Query(`
-SELECT turn_id
+SELECT turn_id, request_envelope_hash, response_envelope_hash,
+       (response_envelope_enc IS NOT NULL), refs_bin
 FROM turns
 WHERE parent_turn_id IN (`+placeholders(len(arguments))+`)
   AND turn_id NOT IN (`+placeholders(len(arguments), len(arguments))+`)
@@ -336,14 +402,17 @@ ORDER BY created_at_ns, turn_id`, append(arguments, arguments...)...)
 	if err != nil {
 		return fmt.Errorf("postgres writer: select retention checkpoint turns: %w", err)
 	}
-	var childTurnIDs []string
+	var children []retentionCheckpoint
 	for rows.Next() {
-		var turnID string
-		if err := rows.Scan(&turnID); err != nil {
+		var child retentionCheckpoint
+		if err := rows.Scan(&child.TurnID, &child.ReqEnvHash, &child.RespEnvHash, &child.InlineResp, &child.OldRefsBin); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("postgres writer: scan retention checkpoint turn: %w", err)
 		}
-		childTurnIDs = append(childTurnIDs, turnID)
+		child.ReqEnvHash = cloneBytes(child.ReqEnvHash)
+		child.RespEnvHash = cloneBytes(child.RespEnvHash)
+		child.OldRefsBin = cloneBytes(child.OldRefsBin)
+		children = append(children, child)
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("postgres writer: close retention checkpoint turns: %w", err)
@@ -353,33 +422,75 @@ ORDER BY created_at_ns, turn_id`, append(arguments, arguments...)...)
 	}
 
 	memo := make(map[string][]auditmodel.ObjectRef)
-	checkpoints := make([]retentionCheckpoint, 0, len(childTurnIDs))
-	for _, turnID := range childTurnIDs {
-		refs, err := loadRequestRefs(transaction, turnID, memo, make(map[string]bool))
+	for i := range children {
+		refs, err := loadRequestRefs(transaction, children[i].TurnID, memo, make(map[string]bool))
 		if err != nil {
 			return fmt.Errorf("postgres writer: materialize retention checkpoint: %w", err)
 		}
-		checkpoints = append(checkpoints, retentionCheckpoint{TurnID: turnID, Refs: refs})
+		children[i].Refs = refs
 	}
-	for _, checkpoint := range checkpoints {
-		if _, err := transaction.Exec(`DELETE FROM turn_context_ops WHERE turn_id = $1`, checkpoint.TurnID); err != nil {
-			return fmt.Errorf("postgres writer: clear retention checkpoint delta: %w", err)
-		}
-		result, err := transaction.Exec(`
+	for _, checkpoint := range children {
+		if len(checkpoint.OldRefsBin) > 0 {
+			_, oldResp, err := auditmodel.DecodeTurnRefsWithLimit(checkpoint.OldRefsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+			if err != nil {
+				return fmt.Errorf("postgres writer: decode v3 retention checkpoint refs_bin: %w", err)
+			}
+			newRefsBin, err := auditmodel.EncodeTurnRefs(auditmodel.BuildDelta(nil, checkpoint.Refs), oldResp)
+			if err != nil {
+				return fmt.Errorf("postgres writer: encode v3 retention checkpoint refs_bin: %w", err)
+			}
+			oldCounts, err := v3TurnObjectRefCounts(checkpoint.ReqEnvHash, checkpoint.RespEnvHash, checkpoint.InlineResp, checkpoint.OldRefsBin)
+			if err != nil {
+				return err
+			}
+			newCounts, err := v3TurnObjectRefCounts(checkpoint.ReqEnvHash, checkpoint.RespEnvHash, checkpoint.InlineResp, newRefsBin)
+			if err != nil {
+				return err
+			}
+			netDeltas := make(map[[32]byte]int32, len(newCounts)+len(oldCounts))
+			for h, c := range newCounts {
+				netDeltas[h] += c
+			}
+			for h, c := range oldCounts {
+				netDeltas[h] -= c
+			}
+			if err := applyV3RefCountDeltas(transaction, netDeltas); err != nil {
+				return err
+			}
+			result, err := transaction.Exec(`
+UPDATE turns
+SET parent_turn_id = NULL,
+    parent_base = 'root',
+    link_reason = 'retention_checkpoint',
+    link_confidence = 100,
+    refs_bin = $1
+WHERE turn_id = $2`, newRefsBin, checkpoint.TurnID)
+			if err != nil {
+				return fmt.Errorf("postgres writer: update v3 retention checkpoint turn: %w", err)
+			}
+			if err := requireOneRow(result, "update retention checkpoint turn"); err != nil {
+				return err
+			}
+		} else {
+			if _, err := transaction.Exec(`DELETE FROM turn_context_ops WHERE turn_id = $1`, checkpoint.TurnID); err != nil {
+				return fmt.Errorf("postgres writer: clear retention checkpoint delta: %w", err)
+			}
+			result, err := transaction.Exec(`
 UPDATE turns
 SET parent_turn_id = NULL,
     parent_base = 'root',
     link_reason = 'retention_checkpoint',
     link_confidence = 100
 WHERE turn_id = $1`, checkpoint.TurnID)
-		if err != nil {
-			return fmt.Errorf("postgres writer: update retention checkpoint turn: %w", err)
-		}
-		if err := requireOneRow(result, "update retention checkpoint turn"); err != nil {
-			return err
-		}
-		if err := insertContextOperations(transaction, checkpoint.TurnID, auditmodel.BuildDelta(nil, checkpoint.Refs)); err != nil {
-			return fmt.Errorf("postgres writer: save retention checkpoint delta: %w", err)
+			if err != nil {
+				return fmt.Errorf("postgres writer: update retention checkpoint turn: %w", err)
+			}
+			if err := requireOneRow(result, "update retention checkpoint turn"); err != nil {
+				return err
+			}
+			if err := insertContextOperations(transaction, checkpoint.TurnID, auditmodel.BuildDelta(nil, checkpoint.Refs)); err != nil {
+				return fmt.Errorf("postgres writer: save retention checkpoint delta: %w", err)
+			}
 		}
 		rebuilt, err := loadRequestRefs(transaction, checkpoint.TurnID, make(map[string][]auditmodel.ObjectRef), make(map[string]bool))
 		if err != nil || len(rebuilt) != len(checkpoint.Refs) ||
@@ -453,11 +564,12 @@ WHERE conversation_id IN (`+placeholders(len(arguments))+`)
 		_, err := transaction.Exec(`
 DELETE FROM content_objects
 WHERE object_hash IN (`+placeholders(len(arguments))+`)
+  AND v3_ref_count = 0
   AND NOT EXISTS (
-          SELECT 1 FROM turns WHERE turns.request_envelope_hash = content_objects.object_hash
+          SELECT 1 FROM turns WHERE turns.request_envelope_hash = content_objects.object_hash AND turns.refs_bin IS NULL
       )
   AND NOT EXISTS (
-          SELECT 1 FROM turns WHERE turns.response_envelope_hash = content_objects.object_hash
+          SELECT 1 FROM turns WHERE turns.response_envelope_hash = content_objects.object_hash AND turns.refs_bin IS NULL
       )
   AND NOT EXISTS (
           SELECT 1 FROM turn_context_ops WHERE turn_context_ops.object_hash = content_objects.object_hash

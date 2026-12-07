@@ -164,9 +164,18 @@ func handCases() []normalizeCase {
 		normalizeCase{"completions/prompt array", "openai.completions", input("openai", "/v1/completions", jsonBody(`{"model":"model-example","prompt":["hello","again"],"stream":true}`), completionsSSE)},
 		normalizeCase{"completions/no response", "openai.completions", input("openai", "/v1/completions", jsonBody(`{"model":"model-example","prompt":"hello"}`), base.BodySource{})},
 		normalizeCase{"chat/no response", "openai.chat_completions", input("openai", "/v1/chat/completions", jsonBody(`{"model":"model-example","messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
+		normalizeCase{"chat/with tools", "openai.chat_completions", input("openai", "/v1/chat/completions", jsonBody(`{"model":"model-example","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}`), base.BodySource{})},
+		normalizeCase{"responses/input single with tools", "openai.responses", input("openai", "/v1/responses", jsonBody(`{"model":"model-example","input":"hello","tools":[{"type":"function","name":"lookup"}]}`), base.BodySource{})},
+		normalizeCase{"responses/input none with tools", "openai.responses", input("openai", "/v1/responses", jsonBody(`{"model":"model-example","instructions":"be brief","previous_response_id":"resp_0","tools":[{"type":"function","name":"lookup"}]}`), base.BodySource{})},
+		normalizeCase{"responses_compact/input array with tools", "openai.responses_compact", input("openai", "/v1/responses/compact", jsonBody(`{"model":"model-example","input":[{"role":"user","content":"hello"}],"tools":[{"type":"function","name":"lookup"}]}`), base.BodySource{})},
+		normalizeCase{"responses_compact/input single with tools", "openai.responses_compact", input("openai", "/v1/responses/compact", jsonBody(`{"model":"model-example","input":"hello","tools":[{"type":"function","name":"lookup"}]}`), base.BodySource{})},
+		normalizeCase{"responses_compact/input none with tools", "openai.responses_compact", input("openai", "/v1/responses/compact", jsonBody(`{"model":"model-example","instructions":"be brief","previous_response_id":"resp_0","tools":[{"type":"function","name":"lookup"}]}`), base.BodySource{})},
 		normalizeCase{"anthropic/system none", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
 		normalizeCase{"anthropic/system single", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"system":"be brief","messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
 		normalizeCase{"anthropic/system array", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"system":[{"type":"text","text":"be brief"}],"messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
+		normalizeCase{"anthropic/system none with tools", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
+		normalizeCase{"anthropic/system single with tools", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"system":"be brief","tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
+		normalizeCase{"anthropic/system array with tools", "anthropic.messages", input("anthropic", "/v1/messages", jsonBody(`{"model":"model-example","max_tokens":16,"system":[{"type":"text","text":"be brief"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello"}]}`), base.BodySource{})},
 	)
 	// Both Gemini parsers read a response by its form, not by the operation,
 	// so each is driven with every form.
@@ -183,6 +192,8 @@ func handCases() []normalizeCase {
 			normalizeCase{name + "/system none", name, input("gemini", path, jsonBody(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`), geminiJSON)},
 			normalizeCase{name + "/system null", name, input("gemini", path, jsonBody(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"systemInstruction":null}`), geminiSSE)},
 			normalizeCase{name + "/system single", name, input("gemini", path, jsonBody(`{"systemInstruction":{"parts":[{"text":"be brief"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`), geminiArray)},
+			normalizeCase{name + "/system none with tools", name, input("gemini", path, jsonBody(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"tools":[{"functionDeclarations":[{"name":"lookup"}]}]}`), geminiJSON)},
+			normalizeCase{name + "/system single with tools", name, input("gemini", path, jsonBody(`{"systemInstruction":{"parts":[{"text":"be brief"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}],"tools":[{"functionDeclarations":[{"name":"lookup"}]}]}`), geminiJSON)},
 			normalizeCase{name + "/no response", name, input("gemini", path, jsonBody(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`), base.BodySource{})},
 		)
 	}

@@ -64,7 +64,7 @@ func TestGetReconstructsContentAddressedChatTurn(t *testing.T) {
 		ResponseOriginal: map[string]any{
 			"id": "response-example", "choices": []any{map[string]any{"message": responseMessage}},
 		},
-		ResponseID: "response-example", CreatedAtNS: 3,
+		ResponseID: "response-example", CreatedAtNS: 3, UseLegacyGZIP: true,
 	}, cipher)
 	if err != nil {
 		t.Fatal(err)
@@ -323,6 +323,7 @@ func TestListCollapseConversationsIgnoresRowFilteredTurns(t *testing.T) {
 			t.Fatal(err)
 		}
 		turn.CreatedAtNS = startedAtNS + 2
+		turn.UseLegacyGZIP = true
 		prepared, err := auditmodel.Prepare(turn, cipher)
 		if err != nil {
 			t.Fatal(err)

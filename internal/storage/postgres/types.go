@@ -14,6 +14,7 @@ import (
 const (
 	CaptureVersion1        = storage.CaptureVersion1
 	CaptureVersion2        = storage.CaptureVersion2
+	CaptureVersion3        = storage.CaptureVersion3
 	StageRequestReceived   = storage.StageRequestReceived
 	StageRequestSent       = storage.StageRequestSent
 	StageResponseReceived  = storage.StageResponseReceived
@@ -51,6 +52,9 @@ const (
 	RetentionFull          = storage.RetentionFull
 	ChunkCompressionNone   = storage.ChunkCompressionNone
 	ChunkCompressionGZIP   = storage.ChunkCompressionGZIP
+	ChunkCompressionZSTD   = storage.ChunkCompressionZSTD
+	ChunkCompressionZSTDH1 = storage.ChunkCompressionZSTDH1
+	ChunkCompressionZSTDJ1 = storage.ChunkCompressionZSTDJ1
 	GapReasonDBUnavailable = storage.GapReasonDBUnavailable
 	GapReasonQueueFull     = storage.GapReasonQueueFull
 	GapReasonEncryption    = storage.GapReasonEncryption
@@ -68,9 +72,10 @@ const (
 const APIKeyFingerprintSize = storage.APIKeyFingerprintSize
 
 const (
-	writerQueueCapacity = 1024
-	writerBatchSize     = 64
-	RetentionBatchLimit = storage.RetentionBatchLimit
+	writerQueueCapacity     = 4096
+	writerBatchSize         = 512
+	writerBatchPayloadBytes = 32 << 20
+	RetentionBatchLimit     = storage.RetentionBatchLimit
 )
 
 var (
@@ -181,6 +186,12 @@ type StageCommit = storage.StageCommit
 // HeaderBlock is the sealed header block of one audit.
 type HeaderBlock = storage.HeaderBlock
 
+// CaptureBlock is the single-row capture version 3 storage block.
+type CaptureBlock = storage.CaptureBlock
+
+// CommitAndFinalize is the atomic capture v3 + parse + turn + integrity op.
+type CommitAndFinalize = storage.CommitAndFinalize
+
 // ChunkSource can be iterated more than once over sealed owning chunks.
 type ChunkSource = storage.ChunkSource
 
@@ -214,7 +225,7 @@ func validateAuditRecord(record AuditRecord) error {
 	if record.AuditID == "" || record.RouteID == "" || record.Protocol == "" || record.ParserName == "" || record.Method == "" || record.Path == "" {
 		return errors.New("postgres: audit record has empty required field")
 	}
-	if len(record.RequestURIEnc) == 0 {
+	if storage.EffectiveCaptureVersion(record.CaptureVersion) != CaptureVersion3 && len(record.RequestURIEnc) == 0 {
 		return errors.New("postgres: encrypted request URI is required")
 	}
 	if record.StartedAtNS == 0 {
@@ -271,7 +282,7 @@ func validateBodyStream(body BodyStream) error {
 
 func validateChunk(chunk BodyChunk) error {
 	if chunk.AuditID == "" || !validStage(chunk.Stage) || chunk.Seq < 0 || chunk.Offset < 0 || chunk.PlaintextLength < 0 || chunk.EncodedLength < 0 || chunk.ObservedAtNS == 0 || len(chunk.DataEnc) == 0 ||
-		(chunk.Compression != ChunkCompressionNone && chunk.Compression != ChunkCompressionGZIP) {
+		!storage.ValidCompression(chunk.Compression) {
 		return errors.New("postgres: invalid body chunk")
 	}
 	return nil
@@ -380,7 +391,7 @@ func validateStageFinish(finish StageFinish) error {
 		if timeline.EventCount != finish.Body.StreamEventCount || timeline.EventCount <= 0 ||
 			!validObservedRange(timeline.FirstEventAtNS, timeline.LastEventAtNS) ||
 			timeline.Complete != finish.Body.StreamTimelineComplete || timeline.PlaintextLength <= 0 || len(timeline.DataEnc) == 0 ||
-			(timeline.Compression != ChunkCompressionNone && timeline.Compression != ChunkCompressionGZIP) {
+			!storage.ValidCompression(timeline.Compression) {
 			return errors.New("postgres: invalid stream timeline")
 		}
 	}

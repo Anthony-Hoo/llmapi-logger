@@ -674,7 +674,7 @@ func TestVersionSixDatabaseUpgradesAndVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	for _, rollback := range []string{rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL, rollbackToSchemaSixSQL} {
 		if _, err := admin.ExecContext(ctx, rollback); err != nil {
 			t.Fatal(err)
 		}

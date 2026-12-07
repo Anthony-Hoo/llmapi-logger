@@ -22,19 +22,33 @@ const (
 )
 
 func preloadAncestorHeaders(tx dbTransaction, turnID string, memo map[string][]auditmodel.ObjectRef, limit int) (map[string]storedTurnHeader, error) {
+	return preloadAncestorHeadersForSchema(tx, turnID, memo, limit, schemaLive)
+}
+
+func preloadAncestorHeadersForSchema(tx dbTransaction, turnID string, memo map[string][]auditmodel.ObjectRef, limit int, schema digestSchema) (map[string]storedTurnHeader, error) {
 	cached := make([]string, 0, len(memo))
 	for id := range memo {
 		cached = append(cached, id)
 	}
 	// UNION (not UNION ALL) terminates corrupt cycles without an ever-growing
 	// path array. No ORDER BY forces materialization beyond the explicit limit.
-	rows, err := tx.Query(`WITH RECURSIVE ancestors AS (
+	query := `WITH RECURSIVE ancestors AS (
+ SELECT turn_id,parent_turn_id,parent_base,request_item_count,request_sequence_hash,refs_bin FROM turns WHERE turn_id=$1
+ UNION
+ SELECT t.turn_id,t.parent_turn_id,t.parent_base,t.request_item_count,t.request_sequence_hash,t.refs_bin
+ FROM turns t JOIN ancestors a ON t.turn_id=a.parent_turn_id
+ WHERE NOT (t.turn_id = ANY($2::text[]))
+ ) SELECT turn_id,parent_turn_id,parent_base,request_item_count,request_sequence_hash,refs_bin FROM ancestors LIMIT $3`
+	if schema == schemaBaseline {
+		query = `WITH RECURSIVE ancestors AS (
  SELECT turn_id,parent_turn_id,parent_base,request_item_count,request_sequence_hash FROM turns WHERE turn_id=$1
  UNION
  SELECT t.turn_id,t.parent_turn_id,t.parent_base,t.request_item_count,t.request_sequence_hash
  FROM turns t JOIN ancestors a ON t.turn_id=a.parent_turn_id
  WHERE NOT (t.turn_id = ANY($2::text[]))
- ) SELECT turn_id,parent_turn_id,parent_base,request_item_count,request_sequence_hash FROM ancestors LIMIT $3`, turnID, cached, limit+1)
+ ) SELECT turn_id,parent_turn_id,parent_base,request_item_count,request_sequence_hash FROM ancestors LIMIT $3`
+	}
+	rows, err := tx.Query(query, turnID, cached, limit+1)
 	if err != nil {
 		return nil, fmt.Errorf("postgres writer: preload ancestor headers: %w", err)
 	}
@@ -44,8 +58,14 @@ func preloadAncestorHeaders(tx dbTransaction, turnID string, memo map[string][]a
 		var id string
 		var parent sql.NullString
 		var header storedTurnHeader
-		if err := rows.Scan(&id, &parent, &header.ParentBase, &header.RequestItemCount, &header.RequestSequenceHash); err != nil {
-			return nil, err
+		if schema == schemaLive {
+			if err := rows.Scan(&id, &parent, &header.ParentBase, &header.RequestItemCount, &header.RequestSequenceHash, &header.RefsBin); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := rows.Scan(&id, &parent, &header.ParentBase, &header.RequestItemCount, &header.RequestSequenceHash); err != nil {
+				return nil, err
+			}
 		}
 		if parent.Valid {
 			header.ParentTurnID = &parent.String
@@ -59,41 +79,150 @@ func preloadAncestorHeaders(tx dbTransaction, turnID string, memo map[string][]a
 }
 
 func preloadAncestorReferences(tx dbTransaction, turnIDs, responseIDs []string, limit int) (map[string][]auditmodel.ContextOp, map[string][]auditmodel.ObjectRef, error) {
+	return preloadAncestorReferencesWithHeaders(tx, nil, turnIDs, responseIDs, limit)
+}
+
+func preloadAncestorReferencesWithHeaders(tx dbTransaction, headers map[string]storedTurnHeader, turnIDs, responseIDs []string, limit int) (map[string][]auditmodel.ContextOp, map[string][]auditmodel.ObjectRef, error) {
 	operations := make(map[string][]auditmodel.ContextOp, len(turnIDs))
 	responses := make(map[string][]auditmodel.ObjectRef, len(responseIDs))
-	rows, err := tx.Query(`SELECT turn_id,operation,item_count,slot,object_hash,semantic_hash FROM (SELECT turn_id,op_index,operation,item_count,slot,object_hash,semantic_hash FROM turn_context_ops WHERE turn_id=ANY($1::text[]) LIMIT $2) bounded ORDER BY turn_id,op_index`, turnIDs, limit+1)
-	if err != nil {
-		return nil, nil, err
-	}
 	used := 0
-	for rows.Next() {
-		var id string
-		var op auditmodel.ContextOp
-		var slot sql.NullString
-		var objectHash, semanticHash []byte
-		if err := rows.Scan(&id, &op.Operation, &op.Count, &slot, &objectHash, &semanticHash); err != nil {
-			rows.Close()
-			return nil, nil, err
-		}
-		used++
-		if used > limit {
-			rows.Close()
-			return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
-		}
-		if op.Operation == auditmodel.OperationInsert {
-			op.Ref = &auditmodel.ObjectRef{Slot: slot.String, ObjectHash: objectHash, SemanticHash: semanticHash}
-		}
-		operations[id] = append(operations[id], op)
+
+	// Decode any v3 turns directly from preloaded refs_bin (0 extra queries!).
+	var legacyTurnIDs []string
+	var legacyRespIDs []string
+	needResp := make(map[string]bool, len(responseIDs))
+	for _, id := range responseIDs {
+		needResp[id] = true
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, nil, err
+	for _, id := range turnIDs {
+		if h, ok := headers[id]; ok && len(h.RefsBin) > 0 {
+			ops, resp, err := auditmodel.DecodeTurnRefsWithLimit(h.RefsBin, limit-used, limit)
+			if err != nil {
+				return nil, nil, localWriteError("postgres writer: decode turns.refs_bin: " + err.Error())
+			}
+			used += len(ops)
+			if used > limit {
+				return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
+			}
+			operations[id] = ops
+			if needResp[id] {
+				used += len(resp)
+				if used > limit {
+					return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
+				}
+				responses[id] = resp
+				delete(needResp, id)
+			}
+			continue
+		}
+		legacyTurnIDs = append(legacyTurnIDs, id)
 	}
-	if len(responseIDs) == 0 {
+	for id := range needResp {
+		if h, ok := headers[id]; ok && len(h.RefsBin) > 0 {
+			_, resp, err := auditmodel.DecodeTurnRefsWithLimit(h.RefsBin, limit, limit-used)
+			if err != nil {
+				return nil, nil, localWriteError("postgres writer: decode turns.refs_bin: " + err.Error())
+			}
+			used += len(resp)
+			if used > limit {
+				return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
+			}
+			responses[id] = resp
+			continue
+		}
+		legacyRespIDs = append(legacyRespIDs, id)
+	}
+	if len(legacyTurnIDs) == 0 && len(legacyRespIDs) == 0 {
 		return operations, responses, nil
 	}
-	rows, err = tx.Query(`SELECT turn_id,slot,object_hash,semantic_hash FROM (SELECT turn_id,ordinal,slot,object_hash,semantic_hash FROM turn_response_items WHERE turn_id=ANY($1::text[]) LIMIT $2) bounded ORDER BY turn_id,ordinal`, responseIDs, limit-used+1)
+	if len(legacyTurnIDs) > 0 {
+		rows, err := tx.Query(`SELECT turn_id,operation,item_count,slot,object_hash,semantic_hash FROM (SELECT turn_id,op_index,operation,item_count,slot,object_hash,semantic_hash FROM turn_context_ops WHERE turn_id=ANY($1::text[]) LIMIT $2) bounded ORDER BY turn_id,op_index`, legacyTurnIDs, limit-used+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var id string
+			var op auditmodel.ContextOp
+			var slot sql.NullString
+			var objectHash, semanticHash []byte
+			if err := rows.Scan(&id, &op.Operation, &op.Count, &slot, &objectHash, &semanticHash); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			used++
+			if used > limit {
+				rows.Close()
+				return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
+			}
+			if op.Operation == auditmodel.OperationInsert {
+				op.Ref = &auditmodel.ObjectRef{Slot: slot.String, ObjectHash: objectHash, SemanticHash: semanticHash}
+			}
+			operations[id] = append(operations[id], op)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(legacyRespIDs) == 0 {
+		return operations, responses, nil
+	}
+	// Only check turns.refs_bin for responseIDs that were NOT already loaded in
+	// headers (i.e. memoized parent endpoints). For legacy chains where every
+	// parent in headers had refs_bin NULL and no endpoint was memoized, this
+	// issues ZERO queries on turns.
+	if headers != nil {
+		var unchecked []string
+		for _, id := range legacyRespIDs {
+			if _, known := headers[id]; !known {
+				unchecked = append(unchecked, id)
+			}
+		}
+		if len(unchecked) > 0 {
+			rRows, err := tx.Query(`SELECT turn_id, refs_bin FROM turns WHERE turn_id = ANY($1::text[]) AND refs_bin IS NOT NULL`, unchecked)
+			if err != nil {
+				return nil, nil, err
+			}
+			foundV3 := make(map[string]bool)
+			for rRows.Next() {
+				var id string
+				var refsBin []byte
+				if err := rRows.Scan(&id, &refsBin); err != nil {
+					_ = rRows.Close()
+					return nil, nil, err
+				}
+				_, resp, err := auditmodel.DecodeTurnRefsWithLimit(refsBin, limit, limit-used)
+				if err != nil {
+					_ = rRows.Close()
+					return nil, nil, localWriteError("postgres writer: decode turns.refs_bin: " + err.Error())
+				}
+				used += len(resp)
+				if used > limit {
+					_ = rRows.Close()
+					return nil, nil, localWriteError("postgres writer: ancestor reference limit exceeded")
+				}
+				responses[id] = resp
+				foundV3[id] = true
+			}
+			if err := closeRows(rRows); err != nil {
+				return nil, nil, err
+			}
+			if len(foundV3) > 0 {
+				filtered := legacyRespIDs[:0]
+				for _, id := range legacyRespIDs {
+					if !foundV3[id] {
+						filtered = append(filtered, id)
+					}
+				}
+				legacyRespIDs = filtered
+				if len(legacyRespIDs) == 0 {
+					return operations, responses, nil
+				}
+			}
+		}
+	}
+	rows, err := tx.Query(`SELECT turn_id,slot,object_hash,semantic_hash FROM (SELECT turn_id,ordinal,slot,object_hash,semantic_hash FROM turn_response_items WHERE turn_id=ANY($1::text[]) LIMIT $2) bounded ORDER BY turn_id,ordinal`, legacyRespIDs, limit-used+1)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -236,7 +365,7 @@ func (chains *candidateChains) load(transaction dbTransaction, turnID string) er
 			responseIDs = append(responseIDs, *frame.header.ParentTurnID)
 		}
 	}
-	operationsByTurn, responsesByTurn, err := preloadAncestorReferences(transaction, ids, responseIDs, maxAncestorReferenceRows)
+	operationsByTurn, responsesByTurn, err := preloadAncestorReferencesWithHeaders(transaction, headers, ids, responseIDs, maxAncestorReferenceRows)
 	if err != nil {
 		return err
 	}

@@ -103,6 +103,9 @@ type Session struct {
 	terminal        *TerminalSummary
 	gapRecorded     bool
 	newAPIRequestID *string
+	beginDeferred   bool
+	beginTimer      *time.Timer
+	beginWG         sync.WaitGroup
 
 	finishOnce sync.Once
 	finishErr  error
@@ -128,6 +131,12 @@ type Session struct {
 	// stagedChunks: some chunk of this session went to the stager, whose file
 	// the session releases after the commit.
 	stagedChunks bool
+	// Capture version 3 fields: raw request URI (sealed once into
+	// audit_capture_blocks.sealed_enc at Finish and cleared afterwards) and
+	// the slim BeginAudit record carried directly into CommitAudit /
+	// CommitAndFinalizeAudit so PG skips reading audit_inflight back.
+	requestURI  []byte
+	beginRecord storage.AuditRecord
 }
 
 func newSession(manager *Manager, requestContext context.Context, auditID, routeID string, started time.Time) *Session {
@@ -390,7 +399,7 @@ func (session *Session) finishStageLocked(stage *stageCapture) storage.StageFini
 		if sourceStage := pairedBodySourceStage(stage.name); sourceStage != "" {
 			if source := session.stages[sourceStage]; source != nil && source.body != nil &&
 				body.hashComplete && body.eofSeen && source.body.hashComplete && source.body.eofSeen &&
-				(body.observedLength != source.body.observedLength || !bytesEqual(body.digest.Sum(nil), source.body.digest.Sum(nil))) {
+				(body.observedLength != source.body.observedLength || !bytesEqual(bodyDigestLocked(body), bodyDigestLocked(source.body))) {
 				body.faulted = true
 				body.errorCode = "body_stage_mismatch"
 				session.markStageFaultLocked(stage, body.errorCode)
@@ -413,7 +422,7 @@ func (session *Session) finishStageLocked(stage *stageCapture) storage.StageFini
 			bodyFinish = &storage.BodyFinish{
 				ObservedLength:         body.observedLength,
 				StoredLength:           storedLength,
-				SHA256:                 body.digest.Sum(nil),
+				SHA256:                 bodyDigestLocked(body),
 				HashComplete:           body.hashComplete,
 				EOFSeen:                body.eofSeen,
 				State:                  bodyState,
@@ -520,7 +529,7 @@ func (session *Session) addHeadersLocked(stage *stageCapture, kind string, heade
 	if len(headers) == 0 || !stage.persisted {
 		return
 	}
-	if session.headerBlockLocked() {
+	if session.snapshotHeadersModeLocked() {
 		session.snapshotHeadersLocked(stage, kind, headers)
 		return
 	}

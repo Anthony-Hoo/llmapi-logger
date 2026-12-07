@@ -36,10 +36,15 @@ schema generation 2 的破坏性 migration 会清除旧 audit 数据；若升级
 
 ## 4. 压缩后加密
 
-顺序固定为：plaintext/canonical bytes -> 可选 gzip -> AES-GCM。
+顺序固定为：plaintext/canonical bytes -> 可选自适应压缩（`zstd` / `zstd_h1` / `zstd_j1` / `gzip` / `none`）-> AES-GCM。
 
-- 文本、JSON、SSE timeline 和可压缩 raw chunks 使用 gzip，只有节省超过固定开销时才保留 gzip；gzip 输出字节随工具链版本可变，解码一律以存储行自身的 `compression` 与其绑定的 AAD 为准。
-- PNG、JPEG、GIF、WebP、ZIP、GZIP、PDF 等按 magic 判定为已压缩，不重复 gzip。
+- PostgreSQL 存储版本 3（迁移 009）默认使用 Zstd（`internal/bodycodec/zstd.go`）：
+  - `zstd`：通用文本、SSE timeline、raw Body 块与未压缩二进制对象（`SpeedDefault` + `WithLowerEncoderMem(true)`，窗口上限 1 MiB）；
+  - `zstd_h1`：采集版本 3 的 `audit_capture_blocks.sealed_enc`（HTTP Header/URI 块），配固定公开合成字典 `internal/bodycodec/dicts/http_headers_v1.dict`（窗口上限 128 KiB）；
+  - `zstd_j1`：canonical JSON `content_objects` 与内联 `turns.response_envelope_enc`，配固定公开合成字典 `internal/bodycodec/dicts/llm_json_v1.dict`（窗口上限 128 KiB）；
+  - 全部 Zstd 编解码器限制并发池大小为 `min(GOMAXPROCS, 4)` 并启用 `WithDecoderLowmem(true)`，避免高核机器下常驻内存膨胀；只有压缩后确实变小才保留压缩，否则存 `none`。两份字典均由确定性公开合成语料生成并在测试中钉住 SHA-256，不含任何真实环境或用户数据。
+- 历史 `gzip` 与 `none` 行、以及 SQLite 离线兼容路径的 `gzip`/`none` 写入全部 100% 原样可读；解码一律以存储行自身的 `compression`（或码值）与其绑定的 AAD 为准。
+- PNG、JPEG、GIF、WebP、ZIP、GZIP、PDF 等按 magic 判定为已压缩，不重复压缩。
 - binary object 的压缩决策只由实际字节决定，不能由调用者可伪造的 MIME 标签改变。
 - 每个加密单位使用独立随机 12-byte nonce。
 
@@ -64,7 +69,12 @@ AAD 使用 NUL 分隔的受控字段，禁止调用方随意拼接不同格式�
 | external ref | `external_ref`、content hash、JSON pointer、ref kind |
 | stream timeline | audit id、`stream_timeline_v1`、stage、compression |
 | Header 块（`capture_version=2`） | audit id、`header_block_v1`、compression |
-| 入站 User-Agent（`capture_version=2`） | audit id、`user_agent_v1` |
+| 入站 User-Agent（`capture_version=2` / `3`） | audit id、`user_agent_v1` |
+| 采集版本 3 密封块（Header + Request-URI） | audit id、`capture_sealed_v3`、compression |
+| 采集版本 3 单阶段时间线 | audit id、`capture_timeline_v3`、stage、compression |
+| 采集版本 3 多阶段打包时间线 | audit id、`capture_timelines_v3`、compression |
+
+注：存储版本 3 内联在 `turns.response_envelope_enc` 中的小响应 envelope 沿用与 `content_objects` 完全相同的 AAD（`content_object`、object hash、`response_envelope`、compression），读取方解出后按相同对象身份与哈希规则校验。
 
 解密后还必须校验 plaintext/encoded length、object hash、semantic hash、binary hash、sequence hash 和 reconstruction hash。GCM 成功不代表结构自动可信。
 
@@ -123,6 +133,15 @@ JSON 文本不可能以 `0x1f` 开头，两种形式不会混淆。写入端（`
 
 放在哪里由配置和启动检查约束（模块 01 §4 第 18 项）：必须是绝对路径，不能是主密钥所在的目录、包含它或位于其中（按写下的路径和跟随符号链接后的实际位置各比一次，在加载配置时做，运行中改动的链接看不到），这样同一个卷、同一份备份里不会同时有密文和打开它的密钥；目录以 0700、文件以 0600 创建，Unix 上要求目录属主是进程用户、组和其他用户没有权限，Windows 交给目录 ACL。目录里的文件是证据的一部分，备份和权限按审计数据对待；部署见[部署说明](../deployment/README.md) 3.2。
 
+### 5.5 采集版本 3 块格式与加密列（`capture_version=3`）
+
+PostgreSQL 迁移 009（schema 版本 9）引入 `capture_version = 3` 与单行 `audit_capture_blocks`（`internal/captureblock`），进一步隔离未加密运行元数据与认证加密的敏感字节：
+
+- **`meta_bin`（未加密运行元数据）**：魔数 `LLCM` + 版本 `0x01`，以紧凑二进制 + 字符串驻留表存储所有已观察阶段的元数据（含 `content_type`/`content_encoding`）、Body 流聚合统计（长度、SHA-256、保留状态、块数、事件数）以及时间线摘要（不含任何 Header 值、Request-URI 或 Body 字节）。存储层与查询列表/详情元信息无需持有密钥即可直接解码。
+- **`sealed_enc`（加密 Header + Request-URI 块）**：魔数 `LLCS` + 版本 `0x01`，将可选原始 `request_uri` 字节与标准 `LLHB` Header 块打包为一个明文缓冲，以 `zstd_h1` 压缩并用 AAD `(audit_id, "capture_sealed_v3", compression)` 做 AES-256-GCM 加密。因此版本 3 行的 `audit_records.request_uri_enc` 恒为 `NULL`；入站 User-Agent 仍单独密封在 `audit_records.user_agent_enc`（AAD `(audit_id, "user_agent_v1")`），保证普通列表不解密 `sealed_enc`。
+- **`timeline_enc`（独立加密 SSE 时间线）**：单阶段使用 `streamtimeline` 二进制明文与 AAD `(audit_id, "capture_timeline_v3", stage, compression)`，多阶段以魔数 `LLCT` + 版本 `0x01` 打包并使用 AAD `(audit_id, "capture_timelines_v3", compression)`，以 `zstd` 压缩。与 `sealed_enc` 分离确保时间线读取永远不会解密 Header 或 Request-URI。
+- **向后兼容**：`capture_version` 为 1、2、3 的行可在同一库中共存；读取方、详情 API、冷归档导出与完整性校验均按 `capture_version` 分派。
+
 ## 6. 内容寻址与密文随机性
 
 内容地址在压缩和加密前计算：
@@ -150,11 +169,12 @@ data URL 先严格 Base64 解码，再按原始字节寻址。实际媒体类型
 
 事件类型：
 
-- `capture_finalized`：audit 终结或 process-exit recovery 后；
-- `semantic_compacted`：verified turn、对象和 retention 状态原子保存后；
-- `reconstruction_failed`：normalization/reconstruction 无法验证时。
+- `capture_finalized`：audit 终结（非内联路径）或 process-exit recovery 后；其中版本 3 使用域字符串 `llmapi-logger/capture-payload/v3\x00`，覆盖 `audit_records` 终态、`user_agent_enc` 哈希、`meta_bin` 解码后的全部阶段/Body/时间线元信息以及 `sealed_enc` 摘要；
+- `semantic_compacted`：异步路径下 verified turn、对象和 retention 状态原子保存后；
+- `reconstruction_failed`：normalization/reconstruction 无法验证时；
+- `audit_finalized`（迁移 009 新增）：版本 3 内联终结快路径（`CommitAndFinalizeAudit`）原子提交采集终态、解析结果、轮次与对象时写入的单条完整性事件，使用域字符串 `llmapi-logger/audit-finalized/v3\x00`，一次绑定完整采集摘要与语义/轮次/对象摘要，使稳态每条 audit 的永久完整性事件由 2 条减半为 1 条。
 
-启动时按 sequence 验证整条链；对仍存在的 audit 还会重新计算当前 payload digest。终结 audit 缺少 capture event、turn 缺少 semantic event、MAC/previous MAC/payload 不一致都会使审计存储 not-ready。
+启动时按 sequence 验证整条链；对仍存在的 audit 还会重新计算当前 payload digest（按 `capture_version` 与 `event_type` 分派，v1/v2/v3 及 `audit_finalized` 均严格验证）。终结 audit 缺少 capture/finalized 事件、turn 缺少 semantic/finalized 事件、MAC/previous MAC/payload 不一致都会使审计存储 not-ready。
 
 该链能发现事件或受保护 payload 被修改、重排或删除，但无法单独证明数据库尾部从某个历史备份整体截断；需要外部备份或锚点解决该威胁。
 

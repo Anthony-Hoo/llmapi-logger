@@ -63,6 +63,41 @@ type headerBlockSupport interface {
 	SupportsHeaderBlock() bool
 }
 
+// captureV3Support is implemented by a store that supports capture version 3
+// (audit_inflight, audit_capture_blocks, turns.refs_bin, and atomic
+// CommitAndFinalizeAudit).
+type captureV3Support interface {
+	SupportsCaptureV3() bool
+}
+
+// zstdSupport is implemented by a store whose schema accepts Zstd compression
+// codecs (zstd, zstd_h1, zstd_j1).
+type zstdSupport interface {
+	SupportsZSTD() bool
+}
+
+// commitAndFinalizeStore is implemented by capture version 3 stores that
+// atomically persist capture + parsed result + verified turn graph in one op.
+type commitAndFinalizeStore interface {
+	CommitAndFinalizeAudit(context.Context, storage.CommitAndFinalize) (storage.AuditFinish, error)
+}
+
+// InlineResult is returned by an InlineFinalizer installed via
+// Manager.SetInlineFinalizer. When OK is true, ParsedAudit holds the verified
+// parsed result and turn graph ready for CommitAndFinalizeAudit, and
+// PostCommit (when non-nil) is invoked once after commit succeeds to enqueue
+// asynchronous derived analysis (insights / org reports) without blocking
+// request completion.
+type InlineResult struct {
+	OK          bool
+	ParsedAudit storage.ParsedAudit
+	PostCommit  func(meta storage.AnalysisAuditMeta)
+}
+
+// InlineFinalizer parses, normalizes, and verifies an in-memory audit before
+// database commit so normal requests skip writing raw body chunks to storage.
+type InlineFinalizer func(ctx context.Context, audit storage.ParserAudit, evidence *handover.Evidence) InlineResult
+
 // Defaults of the capture write path (design F.1, B.8).
 const (
 	DefaultStageBytes    = 8 << 20
@@ -119,9 +154,13 @@ type Manager struct {
 	callerNotify func(string) bool
 	// handover takes committed audits (handover.go).
 	handover func(handover.Job) bool
+	// inlineFinalizer runs optional pre-commit parse+normalize on v3 audits.
+	inlineFinalizer InlineFinalizer
 
 	// captureVersion is the capture_version the sessions write.
 	captureVersion int
+	// supportsZSTD reports whether body chunks may use adaptive Zstd.
+	supportsZSTD bool
 	// commitRetries is the live retry count of CommitAudit (SetCommitRetries).
 	commitRetries atomic.Int32
 	stageBytes    int64
@@ -200,14 +239,21 @@ func NewManagerWithOptions(store Store, cipher security.Cipher, fingerprints *se
 		return nil, ErrUnifiedUnsupported
 	}
 	manager.captureVersion = captureVersionFor(store)
+	if zstd, ok := store.(zstdSupport); ok && zstd.SupportsZSTD() {
+		manager.supportsZSTD = true
+	}
 	manager.gaps = newGapBuffer(store, logger, func() time.Time { return manager.now() })
 	return manager, nil
 }
 
 // captureVersionFor is the single place that chooses the capture version the
-// sessions write: version 2 (the header block) on a store that writes it,
-// which is PostgreSQL; version 1 otherwise, which is SQLite (H.2).
+// sessions write: version 3 on a store that supports audit_capture_blocks and
+// CommitAndFinalizeAudit (PostgreSQL v3), version 2 on a header-block store,
+// and version 1 otherwise (legacy SQLite).
 func captureVersionFor(store Store) int {
+	if support, ok := store.(captureV3Support); ok && support.SupportsCaptureV3() {
+		return storage.CaptureVersion3
+	}
 	if support, ok := store.(headerBlockSupport); ok && support.SupportsHeaderBlock() {
 		return storage.CaptureVersion2
 	}
@@ -240,6 +286,25 @@ func (manager *Manager) MemoryInUse() int64 {
 		return 0
 	}
 	return manager.budget.Used()
+}
+
+// ReserveMemory charges size bytes against the process-wide plaintext memory
+// budget (audit.memory.global_bytes). It returns false without reserving when
+// size does not fit. Callers that receive true must call ReleaseMemory(size)
+// once the payload is released.
+func (manager *Manager) ReserveMemory(size int64) bool {
+	if manager == nil {
+		return true
+	}
+	return manager.budget.reserve(size)
+}
+
+// ReleaseMemory returns size bytes previously reserved with ReserveMemory.
+func (manager *Manager) ReleaseMemory(size int64) {
+	if manager == nil {
+		return
+	}
+	manager.budget.release(size)
 }
 
 // NewUnavailable constructs a manager that preserves configured admission
@@ -330,6 +395,27 @@ func (manager *Manager) completionNotifier() func(string) bool {
 	return manager.notify
 }
 
+// SetInlineFinalizer installs an optional pre-commit inline parse+normalize
+// hook used by capture version 3 sessions to commit verified turns atomically
+// via CommitAndFinalizeAudit without persisting raw body chunks.
+func (manager *Manager) SetInlineFinalizer(fn InlineFinalizer) {
+	if manager == nil {
+		return
+	}
+	manager.notifyMu.Lock()
+	manager.inlineFinalizer = fn
+	manager.notifyMu.Unlock()
+}
+
+func (manager *Manager) inlineFinalizerFunc() InlineFinalizer {
+	if manager == nil {
+		return nil
+	}
+	manager.notifyMu.RLock()
+	defer manager.notifyMu.RUnlock()
+	return manager.inlineFinalizer
+}
+
 func (manager *Manager) callerNotifier() func(string) bool {
 	if manager == nil {
 		return nil
@@ -363,15 +449,23 @@ func (manager *Manager) Begin(ctx context.Context, request *http.Request, match 
 	if requestURI == "" && request.URL != nil {
 		requestURI = request.URL.RequestURI()
 	}
-	requestURIAdditionalData, err := security.AAD(auditID, "request_uri")
-	if err != nil {
-		manager.recordGap(storage.GapReasonEncryption)
-		return nil, fmt.Errorf("audit: request URI AAD: %w", err)
-	}
-	requestURIEncrypted, err := manager.cipher.Encrypt(requestURIAdditionalData, []byte(requestURI))
-	if err != nil {
-		manager.recordGap(storage.GapReasonEncryption)
-		return nil, fmt.Errorf("audit: encrypt request URI: %w", err)
+	var requestURIEncrypted []byte
+	var rawRequestURI []byte
+	if manager.captureVersion == storage.CaptureVersion3 {
+		// Capture version 3 seals the request URI once together with all stage
+		// headers in audit_capture_blocks.sealed_enc at Finish.
+		rawRequestURI = []byte(requestURI)
+	} else {
+		requestURIAdditionalData, err := security.AAD(auditID, "request_uri")
+		if err != nil {
+			manager.recordGap(storage.GapReasonEncryption)
+			return nil, fmt.Errorf("audit: request URI AAD: %w", err)
+		}
+		requestURIEncrypted, err = manager.cipher.Encrypt(requestURIAdditionalData, []byte(requestURI))
+		if err != nil {
+			manager.recordGap(storage.GapReasonEncryption)
+			return nil, fmt.Errorf("audit: encrypt request URI: %w", err)
+		}
 	}
 
 	started := manager.now()
@@ -400,7 +494,7 @@ func (manager *Manager) Begin(ctx context.Context, request *http.Request, match 
 		// developer session see its own rejected requests too.
 		APIKeyFPR: manager.fingerprints.FingerprintRequest(request.Header, query),
 	}
-	return manager.beginSession(ctx, request, match, record, started)
+	return manager.beginSession(ctx, request, match, record, rawRequestURI, started)
 }
 
 func gapReasonForWrite(err error) string {

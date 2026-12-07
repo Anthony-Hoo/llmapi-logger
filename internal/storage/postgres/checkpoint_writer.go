@@ -73,7 +73,7 @@ func (store *Store) Checkpoint(ctx context.Context, checkpoint AuditCheckpoint) 
 // 007).
 func requireCaptureVersion(version int) error {
 	switch storage.EffectiveCaptureVersion(version) {
-	case storage.CaptureVersion1, storage.CaptureVersion2:
+	case storage.CaptureVersion1, storage.CaptureVersion2, storage.CaptureVersion3:
 		return nil
 	default:
 		return localWriteError(fmt.Sprintf("postgres writer: capture version %d is not supported by this schema", version))
@@ -326,17 +326,40 @@ func insertChunkRows(transaction dbTransaction, auditID string, source ChunkSour
 		values := make([]string, 0, len(batch))
 		arguments := make([]any, 0, len(batch)*9)
 		for index, chunk := range batch {
-			values = append(values, "("+placeholders(9, index*9)+")")
+			if index == 0 {
+				values = append(values, "($1::text,$2::text,$3::bigint,$4::bigint,$5::bigint,$6::bigint,$7::bigint,$8::text,$9::bytea)")
+			} else {
+				values = append(values, "("+placeholders(9, index*9)+")")
+			}
 			arguments = append(arguments, chunk.AuditID, chunk.Stage, chunk.Seq, chunk.Offset, chunk.PlaintextLength,
 				chunk.EncodedLength, chunk.ObservedAtNS, chunk.Compression, chunk.DataEnc)
 		}
+		count := len(batch)
 		batch, size = batch[:0], 0
-		if _, err := transaction.Exec(`
+		result, err := transaction.Exec(`
 INSERT INTO body_chunks (
     audit_id, stage, seq, "offset", plaintext_length, encoded_length,
     observed_at_ns, compression, data_enc
-) VALUES `+strings.Join(values, ","), arguments...); err != nil {
+)
+SELECT v.audit_id, v.stage, v.seq, v."offset", v.plaintext_length, v.encoded_length,
+       v.observed_at_ns, v.compression, v.data_enc
+FROM (VALUES `+strings.Join(values, ",")+`) AS v(
+    audit_id, stage, seq, "offset", plaintext_length, encoded_length,
+    observed_at_ns, compression, data_enc
+)
+WHERE EXISTS (
+    SELECT 1 FROM body_streams AS b
+    WHERE b.audit_id = v.audit_id AND b.stage = v.stage
+)`, arguments...)
+		if err != nil {
 			insertErr = fmt.Errorf("postgres writer: add chunk: %w", err)
+			return insertErr
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			insertErr = fmt.Errorf("postgres writer: add chunk: %w", err)
+			return insertErr
+		} else if affected != int64(count) {
+			insertErr = localWriteError("postgres writer: add chunk missing parent body_streams row")
 			return insertErr
 		}
 		return nil

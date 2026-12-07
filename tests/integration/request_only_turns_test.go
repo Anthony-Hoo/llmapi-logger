@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/anthropic"
 	"llmapi-logger/internal/parser/streamevidence"
@@ -94,10 +95,39 @@ type storedSide struct {
 func readSide(t *testing.T, database *sql.DB, auditID string, stages ...string) storedSide {
 	t.Helper()
 	var side storedSide
+	var v3Meta *captureblock.Meta
 	for _, stage := range stages {
 		var retention string
 		var stored int64
-		if err := database.QueryRow(`SELECT retention_state, stored_length FROM body_streams WHERE audit_id = $1 AND stage = $2`, auditID, stage).Scan(&retention, &stored); err != nil {
+		err := database.QueryRow(`SELECT retention_state, stored_length FROM body_streams WHERE audit_id = $1 AND stage = $2`, auditID, stage).Scan(&retention, &stored)
+		if err == sql.ErrNoRows {
+			if v3Meta == nil {
+				var started int64
+				var metaBin []byte
+				if qErr := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, auditID).Scan(&started, &metaBin); qErr != nil {
+					t.Fatalf("%s %s: %v", auditID, stage, qErr)
+				}
+				decoded, decErr := captureblock.DecodeMeta(auditID, started, metaBin)
+				if decErr != nil {
+					t.Fatalf("%s %s: %v", auditID, stage, decErr)
+				}
+				v3Meta = &decoded
+			}
+			found := false
+			for _, b := range v3Meta.Bodies {
+				if b.Stage == stage {
+					retention = b.RetentionState
+					stored = b.StoredLength
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s %s: missing from capture block meta_bin", auditID, stage)
+			}
+			err = nil
+		}
+		if err != nil {
 			t.Fatalf("%s %s: %v", auditID, stage, err)
 		}
 		side.retention = append(side.retention, retention)
@@ -235,11 +265,13 @@ WHERE p.audit_id = $1`, auditID).Scan(&result.status, &code, &parsed, &layout, &
 			t.Fatal(err)
 		}
 		result.code, result.responseLayout, result.parent, result.turn = code.String, layout.String, parent.String, layout.Valid
-		plaintext, err := auditmodel.OpenParsedResult(cipher, auditID, "anthropic.messages", parsed)
-		if err != nil {
-			t.Fatal(err)
+		if len(parsed) > 0 {
+			plaintext, err := auditmodel.OpenParsedResult(cipher, auditID, "anthropic.messages", parsed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result.parsed = plaintext
 		}
-		result.parsed = plaintext
 		rows, err := database.Query(`SELECT event_type FROM integrity_events WHERE audit_id = $1 ORDER BY sequence`, auditID)
 		if err != nil {
 			t.Fatal(err)
@@ -267,8 +299,10 @@ WHERE p.audit_id = $1`, auditID).Scan(&result.status, &code, &parsed, &layout, &
 		if name == "residue" {
 			wantStatus, wantCode = "ok", parser.ErrorCodeResponseNotNormalized
 		}
+		eventsStr := strings.Join(stored.events, ",")
+		validEvents := eventsStr == "capture_finalized,semantic_compacted" || eventsStr == "audit_finalized"
 		if !stored.turn || stored.responseLayout != auditmodel.LayoutNone || stored.status != wantStatus || (wantCode != "" && stored.code != wantCode) ||
-			stored.code == "" || stored.code == "normalization_failed" || strings.Join(stored.events, ",") != "capture_finalized,semantic_compacted" {
+			stored.code == "" || stored.code == "normalization_failed" || !validEvents {
 			t.Fatalf("%s: %+v", name, stored)
 		}
 		t.Logf("%s: saved as %s / %s", name, stored.status, stored.code)

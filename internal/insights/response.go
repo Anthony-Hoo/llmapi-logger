@@ -55,7 +55,12 @@ func (analysis *Analysis) applyResponse(input Input, vocab *Vocabulary) {
 			}
 		}
 	}
-	analysis.StopReason = responseStopReason(input.Response)
+	if input.ResponseRoot != nil {
+		analysis.StopReason = objectStopReason(input.ResponseRoot)
+	}
+	if analysis.StopReason == "" && !input.SkipResponseReparse {
+		analysis.StopReason = responseStopReason(input.Response)
+	}
 	if analysis.StopReason == "" {
 		analysis.StopReason = normalizeStop(input.StopReason)
 	}

@@ -11,15 +11,61 @@ import (
 	"strings"
 
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/bodycodec"
 )
 
 const graphHashQueryBatch = 400
 
 func readTurnGraph(ctx context.Context, transaction dbTransaction, auditID string) (*TurnGraph, error) {
+	return readTurnGraphForSchema(ctx, transaction, auditID, schemaLive)
+}
+
+func readTurnGraphForSchema(ctx context.Context, transaction dbTransaction, auditID string, schema digestSchema) (*TurnGraph, error) {
 	var graph TurnGraph
 	var parentTurnID, previousResponseID, responseID sql.NullString
 	var requestItemCount, responseItemCount int
-	err := transaction.QueryRowContext(ctx, `
+	var refsBin, respEnvEnc []byte
+	var respEnvComp, respEnvLen sql.NullInt64
+	var err error
+	if schema == schemaLive {
+		err = transaction.QueryRowContext(ctx, `
+SELECT turn_id, conversation_id, parent_turn_id, parent_base,
+       link_reason, link_confidence, request_layout, response_layout,
+       request_envelope_hash, response_envelope_hash,
+       request_item_count, response_item_count,
+       request_sequence_hash, response_sequence_hash,
+       request_reconstruction_hash, response_reconstruction_hash,
+       reconstruction_status, previous_response_id, response_id, created_at_ns,
+       refs_bin, response_envelope_comp, response_envelope_len, response_envelope_enc
+FROM turns
+WHERE audit_id = $1`, auditID).Scan(
+			&graph.TurnID,
+			&graph.ConversationID,
+			&parentTurnID,
+			&graph.ParentBase,
+			&graph.LinkReason,
+			&graph.LinkConfidence,
+			&graph.RequestLayout,
+			&graph.ResponseLayout,
+			&graph.RequestEnvelopeHash,
+			&graph.ResponseEnvelopeHash,
+			&requestItemCount,
+			&responseItemCount,
+			&graph.RequestSequenceHash,
+			&graph.ResponseSequenceHash,
+			&graph.RequestReconstructionHash,
+			&graph.ResponseReconstructionHash,
+			&graph.ReconstructionStatus,
+			&previousResponseID,
+			&responseID,
+			&graph.CreatedAtNS,
+			&refsBin,
+			&respEnvComp,
+			&respEnvLen,
+			&respEnvEnc,
+		)
+	} else {
+		err = transaction.QueryRowContext(ctx, `
 SELECT turn_id, conversation_id, parent_turn_id, parent_base,
        link_reason, link_confidence, request_layout, response_layout,
        request_envelope_hash, response_envelope_hash,
@@ -29,27 +75,28 @@ SELECT turn_id, conversation_id, parent_turn_id, parent_base,
        reconstruction_status, previous_response_id, response_id, created_at_ns
 FROM turns
 WHERE audit_id = $1`, auditID).Scan(
-		&graph.TurnID,
-		&graph.ConversationID,
-		&parentTurnID,
-		&graph.ParentBase,
-		&graph.LinkReason,
-		&graph.LinkConfidence,
-		&graph.RequestLayout,
-		&graph.ResponseLayout,
-		&graph.RequestEnvelopeHash,
-		&graph.ResponseEnvelopeHash,
-		&requestItemCount,
-		&responseItemCount,
-		&graph.RequestSequenceHash,
-		&graph.ResponseSequenceHash,
-		&graph.RequestReconstructionHash,
-		&graph.ResponseReconstructionHash,
-		&graph.ReconstructionStatus,
-		&previousResponseID,
-		&responseID,
-		&graph.CreatedAtNS,
-	)
+			&graph.TurnID,
+			&graph.ConversationID,
+			&parentTurnID,
+			&graph.ParentBase,
+			&graph.LinkReason,
+			&graph.LinkConfidence,
+			&graph.RequestLayout,
+			&graph.ResponseLayout,
+			&graph.RequestEnvelopeHash,
+			&graph.ResponseEnvelopeHash,
+			&requestItemCount,
+			&responseItemCount,
+			&graph.RequestSequenceHash,
+			&graph.ResponseSequenceHash,
+			&graph.RequestReconstructionHash,
+			&graph.ResponseReconstructionHash,
+			&graph.ReconstructionStatus,
+			&previousResponseID,
+			&responseID,
+			&graph.CreatedAtNS,
+		)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -67,13 +114,20 @@ WHERE audit_id = $1`, auditID).Scan(
 	graph.ResponseReconstructionHash = cloneBytes(graph.ResponseReconstructionHash)
 
 	memo := make(map[string][]auditmodel.ObjectRef)
-	graph.RequestRefs, err = loadRequestRefs(transaction, graph.TurnID, memo, make(map[string]bool))
+	graph.RequestRefs, err = loadRequestRefsForSchema(transaction, graph.TurnID, memo, make(map[string]bool), schema)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: reconstruct turn request refs: %w", err)
 	}
-	graph.ResponseRefs, err = loadResponseRefs(transaction, graph.TurnID)
-	if err != nil {
-		return nil, fmt.Errorf("postgres: read turn response refs: %w", err)
+	if len(refsBin) > 0 {
+		_, graph.ResponseRefs, err = auditmodel.DecodeTurnRefsWithLimit(refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+		if err != nil {
+			return nil, fmt.Errorf("postgres: decode turn response refs: %w", err)
+		}
+	} else {
+		graph.ResponseRefs, err = loadResponseRefsForSchema(transaction, graph.TurnID, schema)
+		if err != nil {
+			return nil, fmt.Errorf("postgres: read turn response refs: %w", err)
+		}
 	}
 	if len(graph.RequestRefs) != requestItemCount || len(graph.ResponseRefs) != responseItemCount ||
 		!auditmodel.EqualHash(auditmodel.SequenceHash(graph.RequestRefs), graph.RequestSequenceHash) ||
@@ -81,8 +135,12 @@ WHERE audit_id = $1`, auditID).Scan(
 		return nil, errors.New("postgres: turn graph sequence verification failed")
 	}
 
+	inlineResp := respEnvComp.Valid && respEnvLen.Valid && len(respEnvEnc) > 0
 	hashes := make([][]byte, 0, len(graph.RequestRefs)+len(graph.ResponseRefs)+2)
-	hashes = append(hashes, graph.RequestEnvelopeHash, graph.ResponseEnvelopeHash)
+	hashes = append(hashes, graph.RequestEnvelopeHash)
+	if !inlineResp {
+		hashes = append(hashes, graph.ResponseEnvelopeHash)
+	}
 	for _, ref := range graph.RequestRefs {
 		hashes = append(hashes, ref.ObjectHash)
 	}
@@ -92,6 +150,22 @@ WHERE audit_id = $1`, auditID).Scan(
 	graph.Objects, err = readGraphObjects(ctx, transaction, hashes)
 	if err != nil {
 		return nil, err
+	}
+	if inlineResp {
+		compName, err := bodycodec.CompressionName(int16(respEnvComp.Int64))
+		if err != nil {
+			return nil, fmt.Errorf("postgres: invalid inline response envelope compression: %w", err)
+		}
+		graph.Objects = append(graph.Objects, auditmodel.StoredContent{
+			Hash:            cloneBytes(graph.ResponseEnvelopeHash),
+			SemanticHash:    cloneBytes(graph.ResponseEnvelopeHash),
+			Kind:            "response_envelope",
+			Compression:     compName,
+			PlaintextLength: respEnvLen.Int64,
+			EncodedLength:   0,
+			DataEnc:         cloneBytes(respEnvEnc),
+		})
+		sort.Slice(graph.Objects, func(i, j int) bool { return bytes.Compare(graph.Objects[i].Hash, graph.Objects[j].Hash) < 0 })
 	}
 	objectHashes := make([][]byte, 0, len(graph.Objects))
 	for _, object := range graph.Objects {
@@ -335,6 +409,33 @@ func (store *Store) LookupAuditObjects(ctx context.Context, contentHashes, binar
 			}
 		}
 	}
+	if len(contentHashes) == 0 && len(binaryHashes) == 0 {
+		return nil, nil, nil
+	}
+	// When every stored object is guaranteed to reside in the zero-plaintext
+	// objectMetaCache (after at least one writer-committed turn), brand-new
+	// hashes cannot exist in PostgreSQL -> skip the reader transaction (0 DB queries!).
+	if store.caches != nil && !store.objectsMayExistInDB.Load() && store.caches.objects.HasAny() {
+		var hitC, hitB [][]byte
+		for _, h := range contentHashes {
+			var k [32]byte
+			copy(k[:], h)
+			if _, ok := store.caches.objects.GetContent(k); ok {
+				hitC = append(hitC, h)
+			}
+		}
+		for _, h := range binaryHashes {
+			var k [32]byte
+			copy(k[:], h)
+			if _, ok := store.caches.objects.GetBinary(k); ok {
+				hitB = append(hitB, h)
+			}
+		}
+		if len(hitC) == 0 && len(hitB) == 0 {
+			return nil, nil, nil
+		}
+		contentHashes, binaryHashes = hitC, hitB
+	}
 	transaction, err := store.readerDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, nil, fmt.Errorf("postgres: begin object lookup: %w", err)
@@ -385,5 +486,5 @@ func ReadImportTurnGraph(ctx context.Context, tx *sql.Tx, auditID string) (*Turn
 	if ctx == nil || tx == nil || auditID == "" {
 		return nil, errors.New("postgres: invalid import graph read")
 	}
-	return readTurnGraph(ctx, tx, auditID)
+	return readTurnGraphForSchema(ctx, tx, auditID, schemaBaseline)
 }

@@ -38,7 +38,14 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 		InlineDataParts:    true,
 	}
 	if input.Request.Present {
-		root, err := decodeRoot(input.Request.Data, "request")
+		var root map[string]any
+		var err error
+		if result.Exchange != nil && result.Exchange.RequestRoot != nil {
+			root = result.Exchange.RequestRoot
+			err = auditmodel.CheckReservedMarkers(root)
+		} else {
+			root, err = decodeRoot(input.Request.Data, "request")
+		}
 		if err != nil {
 			return auditmodel.Turn{}, err
 		}
@@ -54,15 +61,25 @@ func (implementation *Parser) NormalizeAudit(_ context.Context, input base.Input
 	if input.Response.Present {
 		var response normalizedSide
 		var err error
+		var cached *cachedStream
+		if result.Exchange != nil {
+			cached, _ = result.Exchange.StreamState.(*cachedStream)
+		}
 		// The same order Parse uses to tell the three response forms apart.
 		switch {
 		case base.LooksLikeSSE(input.Response.ContentType, input.Response.Data):
-			response, err = normalizeStreamResponse(input.Response.Data, result)
+			response, err = normalizeStreamResponse(input.Response.Data, result, cached)
 		case looksLikeJSONArray(input.Response.Data):
-			response, err = normalizeArrayResponse(input.Response.Data)
+			response, err = normalizeArrayResponse(input.Response.Data, cached)
 		default:
 			var root map[string]any
-			if root, err = decodeRoot(input.Response.Data, "response"); err == nil {
+			if result.Exchange != nil && result.Exchange.ResponseRoot != nil {
+				root = result.Exchange.ResponseRoot
+				err = auditmodel.CheckReservedMarkers(root)
+			} else {
+				root, err = decodeRoot(input.Response.Data, "response")
+			}
+			if err == nil {
 				response, err = normalizeJSONResponse(root)
 			}
 		}
@@ -105,14 +122,8 @@ func decodeRoot(data []byte, side string) (map[string]any, error) {
 // systemInstruction is one Content, so it is one item; a null one stays in
 // the envelope like any other scalar field.
 func normalizeRequest(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	values, exists := envelope[auditmodel.SlotContents]
 	if !exists {
 		return normalizedSide{}, errors.New("gemini normalizer: request has no contents")
@@ -133,6 +144,17 @@ func normalizeRequest(root map[string]any) (normalizedSide, error) {
 		layout = auditmodel.LayoutGeminiRequestSystemSingle
 		items = append(items, auditmodel.Item{Slot: auditmodel.SlotSystemInstruction, Kind: "system_instruction", Value: instruction})
 	}
+	if tools, ok := envelope[auditmodel.SlotTools].([]any); ok && len(tools) > 0 {
+		delete(envelope, auditmodel.SlotTools)
+		for _, tool := range tools {
+			items = append(items, auditmodel.Item{Slot: auditmodel.SlotTools, Kind: "tool", Value: tool})
+		}
+		if layout == auditmodel.LayoutGeminiRequestSystemSingle {
+			layout = auditmodel.LayoutGeminiRequestSystemSingleTools
+		} else {
+			layout = auditmodel.LayoutGeminiRequestSystemNoneTools
+		}
+	}
 	return normalizedSide{layout: layout, envelope: envelope, items: items, original: original}, nil
 }
 
@@ -142,23 +164,28 @@ func normalizeRequest(root map[string]any) (normalizedSide, error) {
 // both are one object. An error body or a prompt block has no candidate
 // content and stays whole in the envelope.
 func normalizeJSONResponse(root map[string]any) (normalizedSide, error) {
-	original, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	envelope, err := cloneMap(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	original := root
+	envelope := auditmodel.ShallowCloneMap(root)
 	items := make([]auditmodel.Item, 0)
-	for _, value := range protocolutil.Slice(envelope["candidates"]) {
-		candidate := protocolutil.Map(value)
-		content, exists := candidate["content"]
-		if !exists || protocolutil.Map(content) == nil {
-			continue
+	if candidates, ok := envelope["candidates"].([]any); ok {
+		clonedCandidates := make([]any, len(candidates))
+		copy(clonedCandidates, candidates)
+		mutated := false
+		for i, value := range candidates {
+			candidate := protocolutil.Map(value)
+			content, exists := candidate["content"]
+			if !exists || protocolutil.Map(content) == nil {
+				continue
+			}
+			clonedCandidate := auditmodel.ShallowCloneMap(candidate)
+			clonedCandidate["content"] = auditmodel.ItemMarker(len(items))
+			clonedCandidates[i] = clonedCandidate
+			items = append(items, auditmodel.Item{Slot: auditmodel.SlotContent, Kind: contentKind(content), Value: content})
+			mutated = true
 		}
-		candidate["content"] = auditmodel.ItemMarker(len(items))
-		items = append(items, auditmodel.Item{Slot: auditmodel.SlotContent, Kind: contentKind(content), Value: content})
+		if mutated {
+			envelope["candidates"] = clonedCandidates
+		}
 	}
 	return normalizedSide{layout: auditmodel.LayoutMarkerEnvelope, envelope: envelope, items: items, original: original}, nil
 }
@@ -168,7 +195,7 @@ func normalizeJSONResponse(root map[string]any) (normalizedSide, error) {
 // with no items: it is a JSON body, kept as canonical JSON like every other
 // one. Its chunks are not folded, because the event description and the
 // residue are defined for SSE events only.
-func normalizeArrayResponse(data []byte) (normalizedSide, error) {
+func normalizeArrayResponse(data []byte, cached *cachedStream) (normalizedSide, error) {
 	var root []any
 	if err := auditmodel.DecodeJSON(data, &root); err != nil {
 		return normalizedSide{}, fmt.Errorf("gemini normalizer: response JSON array: %w", err)
@@ -177,18 +204,20 @@ func normalizeArrayResponse(data []byte) (normalizedSide, error) {
 		return normalizedSide{}, err
 	}
 	// The same completeness rule as for an SSE stream.
-	events, err := arrayEvents(data)
-	if err != nil {
-		return normalizedSide{}, err
+	var fold streamFold
+	if cached != nil {
+		fold = cached.fold
+	} else {
+		events, err := arrayEvents(data)
+		if err != nil {
+			return normalizedSide{}, err
+		}
+		fold = foldStream(events)
 	}
-	if fold := foldStream(events); fold.errored || !fold.complete() {
+	if fold.errored || !fold.complete() {
 		return normalizedSide{}, errIncompleteStream
 	}
-	original, err := auditmodel.CloneJSON(root)
-	if err != nil {
-		return normalizedSide{}, err
-	}
-	return normalizedSide{layout: auditmodel.LayoutMarkerEnvelope, envelope: root, items: []auditmodel.Item{}, original: original}, nil
+	return normalizedSide{layout: auditmodel.LayoutMarkerEnvelope, envelope: root, items: []auditmodel.Item{}, original: root}, nil
 }
 
 // normalizeStreamResponse stores an SSE stream as the compact description of
@@ -196,12 +225,22 @@ func normalizeArrayResponse(data []byte) (normalizedSide, error) {
 // GenerateContentResponse the same answer has without streaming) and the
 // residue: whatever the chunks carry that the folded body does not. The
 // folded body is split as a non-stream response is.
-func normalizeStreamResponse(data []byte, result base.Result) (normalizedSide, error) {
-	events, _ := base.DecodeSSEWithStatus(data)
+func normalizeStreamResponse(data []byte, result base.Result, cached *cachedStream) (normalizedSide, error) {
+	var events []base.SSEEvent
+	var fold streamFold
+	if cached != nil {
+		events = cached.events
+		fold = cached.fold
+	} else {
+		events, _ = base.DecodeSSEWithStatus(data)
+		if len(events) == 0 {
+			return normalizedSide{}, errEmptySSE
+		}
+		fold = foldStream(events)
+	}
 	if len(events) == 0 {
 		return normalizedSide{}, errEmptySSE
 	}
-	fold := foldStream(events)
 	if fold.problem != nil {
 		return normalizedSide{}, fold.problem
 	}
@@ -233,16 +272,14 @@ func normalizeStreamResponse(data []byte, result base.Result) (normalizedSide, e
 	if err != nil {
 		return normalizedSide{}, err
 	}
-	original, err := cloneMap(fields)
+	baseFields, err := cloneMap(fields)
 	if err != nil {
 		return normalizedSide{}, err
 	}
+	original := auditmodel.ShallowCloneMap(baseFields)
 	original[auditmodel.SlotAggregate] = split.original
-	fields[auditmodel.SlotAggregate] = split.envelope
-	envelope, err := cloneMap(fields)
-	if err != nil {
-		return normalizedSide{}, err
-	}
+	envelope := baseFields
+	envelope[auditmodel.SlotAggregate] = split.envelope
 	return normalizedSide{layout: auditmodel.LayoutGeminiStreamResponse, envelope: envelope, items: split.items, original: original}, nil
 }
 

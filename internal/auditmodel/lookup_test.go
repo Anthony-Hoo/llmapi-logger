@@ -151,7 +151,7 @@ func TestPrepareLookupAcceptsValidAlternateEncoding(t *testing.T) {
 	}
 	content, binaries := lookupRows(prepared)
 	for i := range content {
-		if content[i].Compression != CompressionGZIP {
+		if content[i].Compression == CompressionNone {
 			continue
 		}
 		plain, err := openContent(cipher, content[i])
@@ -193,6 +193,29 @@ func BenchmarkPrepareRepeatedHistory(b *testing.B) {
 		b.Fatal(err)
 	}
 	content, binaries := lookupRows(initial)
+	contentMeta := make(map[string]StoredContentMeta, len(initial.Objects))
+	for _, o := range initial.Objects {
+		contentMeta[string(o.Hash)] = StoredContentMeta{
+			Hash:            append([]byte(nil), o.Hash...),
+			SemanticHash:    append([]byte(nil), o.SemanticHash...),
+			Kind:            o.Kind,
+			Compression:     o.Compression,
+			PlaintextLength: o.PlaintextLength,
+			EncodedLength:   o.EncodedLength,
+			DataDigest:      append([]byte(nil), o.DataDigest...),
+		}
+	}
+	binaryMeta := make(map[string]StoredBinaryMeta, len(initial.Binaries))
+	for _, o := range initial.Binaries {
+		binaryMeta[string(o.Hash)] = StoredBinaryMeta{
+			Hash:            append([]byte(nil), o.Hash...),
+			MediaType:       o.MediaType,
+			Compression:     o.Compression,
+			PlaintextLength: o.PlaintextLength,
+			EncodedLength:   o.EncodedLength,
+			DataDigest:      append([]byte(nil), o.DataDigest...),
+		}
+	}
 	for _, hit := range []bool{false, true} {
 		name := "without_lookup"
 		if hit {
@@ -211,6 +234,17 @@ func BenchmarkPrepareRepeatedHistory(b *testing.B) {
 			}
 		})
 	}
+	b.Run("meta_cache_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		metaLookup := func(_, _ [][]byte) (map[string]StoredContentMeta, map[string]StoredBinaryMeta, error) {
+			return contentMeta, binaryMeta, nil
+		}
+		for i := 0; i < b.N; i++ {
+			if _, err := PrepareWithMetaLookup(turn, cipher, metaLookup, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestStoredEncodingVerificationRejectsValidButWrongPlaintext(t *testing.T) {

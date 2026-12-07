@@ -660,17 +660,39 @@ SELECT EXISTS(
 	}, nil
 }
 
+func stripToolRefs(refs []auditmodel.ObjectRef) []auditmodel.ObjectRef {
+	hasTool := false
+	for _, ref := range refs {
+		if ref.Slot == auditmodel.SlotTools {
+			hasTool = true
+			break
+		}
+	}
+	if !hasTool {
+		return refs
+	}
+	filtered := make([]auditmodel.ObjectRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Slot != auditmodel.SlotTools {
+			filtered = append(filtered, ref)
+		}
+	}
+	return filtered
+}
+
 func strongContextRelationship(request, response, current []auditmodel.ObjectRef) (bool, string, int) {
 	if sameRefSequence(request, current) {
 		return true, "retry", 90
 	}
-	post := append(cloneObjectRefs(request), response...)
-	commonPost := semanticPrefix(post, current)
+	reqNoTools := stripToolRefs(request)
+	curNoTools := stripToolRefs(current)
+	post := append(cloneObjectRefs(reqNoTools), response...)
+	commonPost := semanticPrefix(post, curNoTools)
 	if len(post) >= 2 && commonPost >= len(post)-1 {
 		return true, "continuation", 85
 	}
-	commonRequest := semanticPrefix(request, current)
-	minimum := min(len(request), len(current))
+	commonRequest := semanticPrefix(reqNoTools, curNoTools)
+	minimum := min(len(reqNoTools), len(curNoTools))
 	if minimum >= 2 && commonRequest >= 2 && commonRequest*100/minimum >= 70 {
 		return true, "context_edit", 75
 	}

@@ -21,7 +21,14 @@ func validateParsedAudit(value ParsedAudit) error {
 		return nil
 	}
 	turn := value.Turn
-	if turn.AuditID != value.Result.AuditID || turn.ParserName != value.Result.ParserName || turn.Protocol == "" ||
+	if turn.AuditID != value.Result.AuditID || turn.ParserName != value.Result.ParserName {
+		return errors.New("postgres: invalid prepared turn")
+	}
+	return validatePreparedTurn(*turn)
+}
+
+func validatePreparedTurn(turn auditmodel.PreparedTurn) error {
+	if turn.AuditID == "" || turn.ParserName == "" || turn.Protocol == "" ||
 		turn.RequestLayout == "" || turn.ResponseLayout == "" || turn.CreatedAtNS <= 0 ||
 		len(turn.RequestEnvelopeHash) != 32 || len(turn.ResponseEnvelopeHash) != 32 ||
 		len(turn.RequestSequenceHash) != 32 || len(turn.ResponseSequenceHash) != 32 ||
@@ -36,14 +43,14 @@ func validateParsedAudit(value ParsedAudit) error {
 	}
 	for _, object := range turn.Objects {
 		if len(object.Hash) != 32 || len(object.SemanticHash) != 32 || object.Kind == "" ||
-			object.PlaintextLength < 0 || object.EncodedLength < 0 || len(object.DataEnc) == 0 ||
-			(object.Compression != auditmodel.CompressionNone && object.Compression != auditmodel.CompressionGZIP) {
+			object.PlaintextLength < 0 || object.EncodedLength < 0 || (!object.Reused && len(object.DataEnc) == 0) ||
+			!storage.ValidCompression(object.Compression) {
 			return errors.New("postgres: invalid content object")
 		}
 	}
 	for _, binary := range turn.Binaries {
-		if len(binary.Hash) != 32 || binary.MediaType == "" || binary.PlaintextLength < 0 || binary.EncodedLength < 0 || len(binary.DataEnc) == 0 ||
-			(binary.Compression != auditmodel.CompressionNone && binary.Compression != auditmodel.CompressionGZIP) {
+		if len(binary.Hash) != 32 || binary.MediaType == "" || binary.PlaintextLength < 0 || binary.EncodedLength < 0 || (!binary.Reused && len(binary.DataEnc) == 0) ||
+			!storage.ValidCompression(binary.Compression) {
 			return errors.New("postgres: invalid binary object")
 		}
 	}
@@ -74,6 +81,7 @@ func cloneParsedAudit(value ParsedAudit) ParsedAudit {
 		turn.Binaries[index] = binary
 		turn.Binaries[index].Hash = cloneBytes(binary.Hash)
 		turn.Binaries[index].DataEnc = cloneBytes(binary.DataEnc)
+		turn.Binaries[index].DataDigest = cloneBytes(binary.DataDigest)
 	}
 	value.Turn = &turn
 	return value
@@ -93,6 +101,7 @@ func cloneContentObject(value auditmodel.ContentObject) auditmodel.ContentObject
 	value.Hash = cloneBytes(value.Hash)
 	value.SemanticHash = cloneBytes(value.SemanticHash)
 	value.DataEnc = cloneBytes(value.DataEnc)
+	value.DataDigest = cloneBytes(value.DataDigest)
 	value.BinaryRefs = append([]auditmodel.BinaryReference(nil), value.BinaryRefs...)
 	for index := range value.BinaryRefs {
 		value.BinaryRefs[index].BinaryHash = cloneBytes(value.BinaryRefs[index].BinaryHash)

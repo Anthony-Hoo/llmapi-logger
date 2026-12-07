@@ -3,6 +3,7 @@ package parser_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,7 +31,15 @@ func TestLaterTurnLinksUnderTheEarlierOne(t *testing.T) {
 	}
 	for _, situation := range []string{"both with plaintext", "earlier id-only", "earlier left to the scan", "control: later parsed first"} {
 		t.Run(situation, func(t *testing.T) {
-			harness := newFinalizeHarness(t, finalizeStores(t)["sqlite"](t), audit.Options{}, builtin.All())
+			clock := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+			var clockMu sync.Mutex
+			now := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				clock = clock.Add(time.Millisecond)
+				return clock
+			}
+			harness := newFinalizeHarness(t, finalizeStores(t)["sqlite"](t), audit.Options{Now: now}, builtin.All())
 			ctx, stop := context.WithCancel(context.Background())
 			defer stop()
 			if situation != "earlier left to the scan" {

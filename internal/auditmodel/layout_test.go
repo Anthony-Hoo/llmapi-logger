@@ -15,20 +15,29 @@ func TestLayoutNamesArePinned(t *testing.T) {
 	t.Parallel()
 	want := []string{
 		"anthropic.messages.request.system_array",
+		"anthropic.messages.request.system_array.tools.v2",
 		"anthropic.messages.request.system_none",
+		"anthropic.messages.request.system_none.tools.v2",
 		"anthropic.messages.request.system_single",
+		"anthropic.messages.request.system_single.tools.v2",
 		"anthropic.stream.response",
 		"gemini.generate_content.request.system_none",
+		"gemini.generate_content.request.system_none.tools.v2",
 		"gemini.generate_content.request.system_single",
+		"gemini.generate_content.request.system_single.tools.v2",
 		"gemini.stream.response",
 		"marker_envelope",
 		"none",
 		"openai.chat.request.messages",
+		"openai.chat.request.messages.tools.v2",
 		"openai.completions.request.prompt_array",
 		"openai.completions.request.prompt_single",
 		"openai.responses.request.input_array",
+		"openai.responses.request.input_array.tools.v2",
 		"openai.responses.request.input_none",
+		"openai.responses.request.input_none.tools.v2",
 		"openai.responses.request.input_single",
+		"openai.responses.request.input_single.tools.v2",
 		"openai.stream.response",
 		"openai.stream.response.v2",
 	}
@@ -68,13 +77,17 @@ func assembleLegacy(layout string, envelope any, items []Item) (any, error) {
 	switch layout {
 	case LayoutNone:
 		return cloned, nil
-	case LayoutOpenAIChatRequest:
+	case LayoutOpenAIChatRequest, LayoutOpenAIChatRequestTools:
 		if root == nil {
 			return nil, ErrReconstruction
 		}
 		root[SlotMessages] = valuesForSlot(items, values, SlotMessages)
+		if layout == LayoutOpenAIChatRequestTools {
+			root[SlotTools] = valuesForSlot(items, values, SlotTools)
+		}
 		return root, nil
-	case LayoutOpenAIResponsesRequestArray, LayoutOpenAIResponsesRequestSingle, LayoutOpenAIResponsesRequestNone:
+	case LayoutOpenAIResponsesRequestArray, LayoutOpenAIResponsesRequestSingle, LayoutOpenAIResponsesRequestNone,
+		LayoutOpenAIResponsesRequestArrayTools, LayoutOpenAIResponsesRequestSingleTools, LayoutOpenAIResponsesRequestNoneTools:
 		if root == nil {
 			return nil, ErrReconstruction
 		}
@@ -87,17 +100,20 @@ func assembleLegacy(layout string, envelope any, items []Item) (any, error) {
 		}
 		inputs := valuesForSlot(items, values, SlotInput)
 		switch layout {
-		case LayoutOpenAIResponsesRequestArray:
+		case LayoutOpenAIResponsesRequestArray, LayoutOpenAIResponsesRequestArrayTools:
 			root[SlotInput] = inputs
-		case LayoutOpenAIResponsesRequestSingle:
+		case LayoutOpenAIResponsesRequestSingle, LayoutOpenAIResponsesRequestSingleTools:
 			if len(inputs) != 1 {
 				return nil, ErrReconstruction
 			}
 			root[SlotInput] = inputs[0]
-		case LayoutOpenAIResponsesRequestNone:
+		case LayoutOpenAIResponsesRequestNone, LayoutOpenAIResponsesRequestNoneTools:
 			if len(inputs) != 0 {
 				return nil, ErrReconstruction
 			}
+		}
+		if layout == LayoutOpenAIResponsesRequestArrayTools || layout == LayoutOpenAIResponsesRequestSingleTools || layout == LayoutOpenAIResponsesRequestNoneTools {
+			root[SlotTools] = valuesForSlot(items, values, SlotTools)
 		}
 		return root, nil
 	case LayoutOpenAICompletionsPromptArray, LayoutOpenAICompletionsPromptSingle:
@@ -114,27 +130,32 @@ func assembleLegacy(layout string, envelope any, items []Item) (any, error) {
 		}
 		root[SlotPrompt] = prompts[0]
 		return root, nil
-	case LayoutAnthropicMessagesRequestSystemNone, LayoutAnthropicMessagesRequestSystemSingle, LayoutAnthropicMessagesRequestSystemArray:
+	case LayoutAnthropicMessagesRequestSystemNone, LayoutAnthropicMessagesRequestSystemSingle, LayoutAnthropicMessagesRequestSystemArray,
+		LayoutAnthropicMessagesRequestSystemNoneTools, LayoutAnthropicMessagesRequestSystemSingleTools, LayoutAnthropicMessagesRequestSystemArrayTools:
 		if root == nil {
 			return nil, ErrReconstruction
 		}
 		root[SlotMessages] = valuesForSlot(items, values, SlotMessages)
 		system := valuesForSlot(items, values, SlotSystem)
 		switch layout {
-		case LayoutAnthropicMessagesRequestSystemArray:
+		case LayoutAnthropicMessagesRequestSystemArray, LayoutAnthropicMessagesRequestSystemArrayTools:
 			root[SlotSystem] = system
-		case LayoutAnthropicMessagesRequestSystemSingle:
+		case LayoutAnthropicMessagesRequestSystemSingle, LayoutAnthropicMessagesRequestSystemSingleTools:
 			if len(system) != 1 {
 				return nil, ErrReconstruction
 			}
 			root[SlotSystem] = system[0]
-		case LayoutAnthropicMessagesRequestSystemNone:
+		case LayoutAnthropicMessagesRequestSystemNone, LayoutAnthropicMessagesRequestSystemNoneTools:
 			if len(system) != 0 {
 				return nil, ErrReconstruction
 			}
 		}
+		if layout == LayoutAnthropicMessagesRequestSystemNoneTools || layout == LayoutAnthropicMessagesRequestSystemSingleTools || layout == LayoutAnthropicMessagesRequestSystemArrayTools {
+			root[SlotTools] = valuesForSlot(items, values, SlotTools)
+		}
 		return root, nil
-	case LayoutGeminiRequestSystemNone, LayoutGeminiRequestSystemSingle:
+	case LayoutGeminiRequestSystemNone, LayoutGeminiRequestSystemSingle,
+		LayoutGeminiRequestSystemNoneTools, LayoutGeminiRequestSystemSingleTools:
 		// Added after the switch was replaced, in its style, so the table rows
 		// of the Gemini request layouts are held to the same check.
 		if root == nil {
@@ -143,15 +164,18 @@ func assembleLegacy(layout string, envelope any, items []Item) (any, error) {
 		root[SlotContents] = valuesForSlot(items, values, SlotContents)
 		system := valuesForSlot(items, values, SlotSystemInstruction)
 		switch layout {
-		case LayoutGeminiRequestSystemSingle:
+		case LayoutGeminiRequestSystemSingle, LayoutGeminiRequestSystemSingleTools:
 			if len(system) != 1 {
 				return nil, ErrReconstruction
 			}
 			root[SlotSystemInstruction] = system[0]
-		case LayoutGeminiRequestSystemNone:
+		case LayoutGeminiRequestSystemNone, LayoutGeminiRequestSystemNoneTools:
 			if len(system) != 0 {
 				return nil, ErrReconstruction
 			}
+		}
+		if layout == LayoutGeminiRequestSystemNoneTools || layout == LayoutGeminiRequestSystemSingleTools {
+			root[SlotTools] = valuesForSlot(items, values, SlotTools)
 		}
 		return root, nil
 	case LayoutMarkerEnvelope:
@@ -215,7 +239,7 @@ func TestStreamBodyLayoutsAssembleMarkers(t *testing.T) {
 func TestAssembleMatchesLegacySwitch(t *testing.T) {
 	t.Parallel()
 	allSlots := []string{SlotInstructions, SlotMessages, SlotInput, SlotPrompt, SlotOutput, SlotChoice, SlotAggregate, SlotSystem, SlotContent,
-		SlotContents, SlotSystemInstruction}
+		SlotContents, SlotSystemInstruction, SlotTools}
 	envelopes := map[string]func() any{
 		"object": func() any { return map[string]any{"model": "model-example", "kept": []any{"a"}} },
 		"markers": func() any {

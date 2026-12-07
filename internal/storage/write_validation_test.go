@@ -115,7 +115,7 @@ func TestCheckpointValidationAcceptsBothVersions(t *testing.T) {
 func TestCheckpointValidationRejections(t *testing.T) {
 	cases := map[string]func(*AuditCheckpoint){
 		"no audit id":               func(c *AuditCheckpoint) { c.AuditID = "" },
-		"unknown version":           func(c *AuditCheckpoint) { c.CaptureVersion = 3 },
+		"unknown version":           func(c *AuditCheckpoint) { c.CaptureVersion = 4 },
 		"stage of other audit":      func(c *AuditCheckpoint) { c.Stages[0].AuditID = "other" },
 		"stage not streaming":       func(c *AuditCheckpoint) { c.Stages[0].State = StageStateComplete },
 		"stage with end":            func(c *AuditCheckpoint) { c.Stages[0].EndedAtNS = ptr(int64(5)) },
@@ -147,7 +147,7 @@ func TestCheckpointValidationRejections(t *testing.T) {
 			c.Headers = []HTTPHeader{testHeader(StageRequestReceived, HeaderKindHeader, "A", 0)}
 		},
 		"v2 stages without block": func(c *AuditCheckpoint) { c.HeaderBlock = nil },
-		"v2 block compression":    func(c *AuditCheckpoint) { c.HeaderBlock.Compression = "zstd" },
+		"v2 block compression":    func(c *AuditCheckpoint) { c.HeaderBlock.Compression = "lz4" },
 		"v2 block too long":       func(c *AuditCheckpoint) { c.HeaderBlock.PlaintextLength = HeaderBlockMaxPlaintextLength + 1 },
 		"v2 block negative":       func(c *AuditCheckpoint) { c.HeaderBlock.PlaintextLength = -1 },
 		"v2 block empty":          func(c *AuditCheckpoint) { c.HeaderBlock.DataEnc = nil },

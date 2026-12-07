@@ -11,30 +11,42 @@ import (
 const (
 	SchemaVersion = 1
 
-	CompressionNone = "none"
-	CompressionGZIP = "gzip"
+	CompressionNone   = "none"
+	CompressionGZIP   = "gzip"
+	CompressionZSTD   = "zstd"
+	CompressionZSTDH1 = "zstd_h1"
+	CompressionZSTDJ1 = "zstd_j1"
 
 	ItemMarkerKey   = "$llmapi_logger_item_v1"
 	BinaryMarkerKey = "$llmapi_logger_binary_v1"
 
 	LayoutNone                          = "none"
 	LayoutOpenAIChatRequest             = "openai.chat.request.messages"
+	LayoutOpenAIChatRequestTools        = "openai.chat.request.messages.tools.v2"
 	LayoutOpenAIResponsesRequestArray   = "openai.responses.request.input_array"
 	LayoutOpenAIResponsesRequestSingle  = "openai.responses.request.input_single"
 	LayoutOpenAIResponsesRequestNone    = "openai.responses.request.input_none"
+	LayoutOpenAIResponsesRequestArrayTools  = "openai.responses.request.input_array.tools.v2"
+	LayoutOpenAIResponsesRequestSingleTools = "openai.responses.request.input_single.tools.v2"
+	LayoutOpenAIResponsesRequestNoneTools   = "openai.responses.request.input_none.tools.v2"
 	LayoutOpenAICompletionsPromptArray  = "openai.completions.request.prompt_array"
 	LayoutOpenAICompletionsPromptSingle = "openai.completions.request.prompt_single"
 	LayoutMarkerEnvelope                = "marker_envelope"
 	LayoutOpenAIStreamResponse          = "openai.stream.response"
 
-	LayoutAnthropicMessagesRequestSystemNone   = "anthropic.messages.request.system_none"
-	LayoutAnthropicMessagesRequestSystemSingle = "anthropic.messages.request.system_single"
-	LayoutAnthropicMessagesRequestSystemArray  = "anthropic.messages.request.system_array"
-	LayoutAnthropicStreamResponse              = "anthropic.stream.response"
+	LayoutAnthropicMessagesRequestSystemNone        = "anthropic.messages.request.system_none"
+	LayoutAnthropicMessagesRequestSystemSingle      = "anthropic.messages.request.system_single"
+	LayoutAnthropicMessagesRequestSystemArray       = "anthropic.messages.request.system_array"
+	LayoutAnthropicMessagesRequestSystemNoneTools   = "anthropic.messages.request.system_none.tools.v2"
+	LayoutAnthropicMessagesRequestSystemSingleTools = "anthropic.messages.request.system_single.tools.v2"
+	LayoutAnthropicMessagesRequestSystemArrayTools  = "anthropic.messages.request.system_array.tools.v2"
+	LayoutAnthropicStreamResponse                   = "anthropic.stream.response"
 
-	LayoutGeminiRequestSystemNone   = "gemini.generate_content.request.system_none"
-	LayoutGeminiRequestSystemSingle = "gemini.generate_content.request.system_single"
-	LayoutGeminiStreamResponse      = "gemini.stream.response"
+	LayoutGeminiRequestSystemNone        = "gemini.generate_content.request.system_none"
+	LayoutGeminiRequestSystemSingle      = "gemini.generate_content.request.system_single"
+	LayoutGeminiRequestSystemNoneTools   = "gemini.generate_content.request.system_none.tools.v2"
+	LayoutGeminiRequestSystemSingleTools = "gemini.generate_content.request.system_single.tools.v2"
+	LayoutGeminiStreamResponse           = "gemini.stream.response"
 
 	SlotContents          = "contents"
 	SlotSystemInstruction = "systemInstruction"
@@ -173,7 +185,11 @@ type Turn struct {
 	// canonical padded standard encoding of those bytes, so rebuilding it
 	// gives the same string; any other string stays as it is.
 	InlineDataParts bool
-	CreatedAtNS     int64
+	// UseLegacyGZIP restricts newly sealed content and binary objects to
+	// none/gzip instead of zstd/zstd_j1 for legacy stores whose schema only
+	// permits ('none', 'gzip') (such as the SQLite compatibility store).
+	UseLegacyGZIP bool
+	CreatedAtNS   int64
 }
 
 type ObjectRef struct {
@@ -205,8 +221,15 @@ type ContentObject struct {
 	PlaintextLength int64
 	EncodedLength   int64
 	DataEnc         []byte
-	BinaryRefs      []BinaryReference
-	ExternalRefs    []ExternalReference
+	// DataDigest is sha256(DataEnc) when available (computed inline during
+	// sealing or returned from the single-writer metadata cache), allowing
+	// zero-readback integrity digest derivation.
+	DataDigest   []byte
+	// Reused reports that this object already exists in the trusted
+	// single-writer metadata cache and its DataEnc was not re-sealed.
+	Reused       bool
+	BinaryRefs   []BinaryReference
+	ExternalRefs []ExternalReference
 }
 
 type BinaryObject struct {
@@ -216,6 +239,31 @@ type BinaryObject struct {
 	PlaintextLength int64
 	EncodedLength   int64
 	DataEnc         []byte
+	DataDigest      []byte
+	Reused          bool
+}
+
+// StoredContentMeta holds the verified non-ciphertext metadata of a content
+// object already persisted by this single-writer store.
+type StoredContentMeta struct {
+	Hash            []byte
+	SemanticHash    []byte
+	Kind            string
+	Compression     string
+	PlaintextLength int64
+	EncodedLength   int64
+	DataDigest      []byte
+}
+
+// StoredBinaryMeta holds the verified non-ciphertext metadata of a binary
+// object already persisted by this single-writer store.
+type StoredBinaryMeta struct {
+	Hash            []byte
+	MediaType       string
+	Compression     string
+	PlaintextLength int64
+	EncodedLength   int64
+	DataDigest      []byte
 }
 
 // PreparedTurn contains no plaintext provider content.

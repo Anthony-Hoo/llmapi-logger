@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+
 	"llmapi-logger/internal/bodycodec"
 	"llmapi-logger/internal/security"
-	"strconv"
 )
 
-// CipherDetailCodec encrypts Detail JSON with the audit cipher under AAD
+// CipherDetailCodec encrypts Detail payloads with the audit cipher under AAD
 // (audit_id, "analysis_detail", analysis_version).
 type CipherDetailCodec struct {
 	Cipher        security.Cipher
@@ -24,8 +25,8 @@ func detailAAD(auditID string, version int) ([]byte, error) {
 	return security.AAD(auditID, "analysis_detail", strconv.Itoa(version))
 }
 
-// SealDetail encrypts detail for the current AnalysisVersion. The plaintext
-// JSON is cleared before returning.
+// SealDetail encrypts detail for the current AnalysisVersion using AID2+zstd.
+// The plaintext JSON is cleared before returning.
 func (codec CipherDetailCodec) SealDetail(auditID string, detail Detail) ([]byte, error) {
 	if codec.Cipher == nil {
 		return nil, errors.New("insights: nil detail cipher")
@@ -63,6 +64,7 @@ func (codec CipherDetailCodec) OpenDetailContext(ctx context.Context, auditID st
 func (codec CipherDetailCodec) OpenDetailMetadata(ctx context.Context, auditID string, version int, sealed []byte) (Detail, error) {
 	return codec.openDetail(ctx, auditID, version, sealed, false)
 }
+
 func (codec CipherDetailCodec) openDetail(ctx context.Context, auditID string, version int, sealed []byte, resolve bool) (Detail, error) {
 	if ctx == nil {
 		return Detail{}, errors.New("insights: nil detail context")
@@ -90,6 +92,20 @@ func (codec CipherDetailCodec) openDetail(ctx context.Context, auditID string, v
 		return Detail{}, err
 	}
 	defer clear(decoded)
+
+	// AID2 binary compact envelope (Schema 3).
+	if bytes.HasPrefix(decoded, envelopeBinMagic[:]) {
+		if !resolve {
+			env, err := decodeCompactEnvelopeV3(decoded)
+			if err != nil {
+				return Detail{}, err
+			}
+			return env.detailMeta, nil
+		}
+		return codec.openCompactV3(ctx, decoded)
+	}
+
+	// Historical AID1 JSON compact envelope (Schema 2) or legacy standalone JSON.
 	var schema struct {
 		Schema int `json:"detail_schema"`
 	}
@@ -118,8 +134,12 @@ func (codec CipherDetailCodec) openDetail(ctx context.Context, auditID string, v
 
 // The codec version is independent of the analysis vocabulary version. The
 // header is inside AES-GCM, so neither compression metadata nor lengths are
-// trusted before authentication. Historical headerless JSON remains readable.
-var detailMagic = []byte{'A', 'I', 'D', 1}
+// trusted before authentication. Historical headerless JSON and AID1 payloads
+// remain 100% readable.
+var (
+	detailMagic   = []byte{'A', 'I', 'D', 1}
+	detailMagicV2 = []byte{'A', 'I', 'D', 2}
+)
 
 const maxDetailPayload = 64 << 20
 
@@ -127,26 +147,22 @@ func encodeDetailPayload(plain []byte) ([]byte, error) {
 	if len(plain) > maxDetailPayload {
 		return nil, errors.New("insights: detail exceeds limit")
 	}
-	// Small DAG nodes should not each allocate a gzip writer. Compress only
-	// larger payloads, such as legacy snapshots and large tool definitions.
-	compression := bodycodec.CompressionNone
-	encoded := plain
-	if len(plain) >= 4096 {
-		var err error
-		compression, encoded, err = bodycodec.Encode(plain, "application/json")
-		if err != nil {
-			return nil, err
-		}
-		defer clear(encoded)
+	compression, encoded, err := bodycodec.EncodeAdaptive(plain)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(encoded)
+	compCode, err := bodycodec.CompressionCode(compression)
+	if err != nil {
+		return nil, err
 	}
 	result := make([]byte, 9, 9+len(encoded))
-	copy(result, detailMagic)
-	if compression == bodycodec.CompressionGZIP {
-		result[4] = 1
-	}
+	copy(result, detailMagicV2)
+	result[4] = byte(compCode)
 	binary.BigEndian.PutUint32(result[5:9], uint32(len(plain)))
 	return append(result, encoded...), nil
 }
+
 func decodeDetailPayload(encoded []byte) ([]byte, error) {
 	if len(encoded) > maxDetailPayload+9 {
 		return nil, errors.New("insights: detail exceeds limit")
@@ -154,20 +170,31 @@ func decodeDetailPayload(encoded []byte) ([]byte, error) {
 	if !bytes.HasPrefix(encoded, []byte("AID")) {
 		return append([]byte(nil), encoded...), nil
 	}
-	if len(encoded) < 9 || !bytes.Equal(encoded[:4], detailMagic) {
+	if len(encoded) < 9 {
 		return nil, errors.New("insights: unsupported detail codec")
 	}
 	size := int(binary.BigEndian.Uint32(encoded[5:9]))
 	if size > maxDetailPayload {
 		return nil, errors.New("insights: detail exceeds limit")
 	}
-	compression := bodycodec.CompressionNone
-	switch encoded[4] {
-	case 0:
-	case 1:
-		compression = bodycodec.CompressionGZIP
+	switch {
+	case bytes.Equal(encoded[:4], detailMagic):
+		compression := bodycodec.CompressionNone
+		switch encoded[4] {
+		case 0:
+		case 1:
+			compression = bodycodec.CompressionGZIP
+		default:
+			return nil, errors.New("insights: unsupported detail compression")
+		}
+		return bodycodec.Decode(encoded[9:], compression, size)
+	case bytes.Equal(encoded[:4], detailMagicV2):
+		compression, err := bodycodec.CompressionName(int16(encoded[4]))
+		if err != nil {
+			return nil, errors.New("insights: unsupported detail compression")
+		}
+		return bodycodec.Decode(encoded[9:], compression, size)
 	default:
-		return nil, errors.New("insights: unsupported detail compression")
+		return nil, errors.New("insights: unsupported detail codec")
 	}
-	return bodycodec.Decode(encoded[9:], compression, size)
 }

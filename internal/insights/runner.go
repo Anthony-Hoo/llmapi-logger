@@ -3,6 +3,7 @@ package insights
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"llmapi-logger/internal/security"
@@ -58,6 +59,7 @@ type Runner struct {
 	vocab  *Vocabulary
 	fp     Fingerprinter
 	linker *Linker
+	cache  LinkCache
 	now    func() time.Time
 }
 
@@ -82,6 +84,34 @@ func NewRunner(store RunnerStore, cipher security.Cipher, vocab *Vocabulary, fp 
 	return &Runner{store: store, vocab: vocab, fp: fp, linker: linker, now: time.Now}, nil
 }
 
+// SetLinkCache installs an optional zero-plaintext in-memory LinkCache on the
+// runner and its linker.
+func (runner *Runner) SetLinkCache(cache LinkCache) {
+	if runner == nil {
+		return
+	}
+	runner.cache = cache
+	if runner.linker != nil {
+		runner.linker.SetCache(cache)
+	}
+}
+
+// LinkCache returns the currently attached LinkCache, or nil if disabled.
+func (runner *Runner) LinkCache() LinkCache {
+	if runner == nil {
+		return nil
+	}
+	return runner.cache
+}
+
+// InvalidateLinkCache clears all entries in the attached LinkCache (if any).
+func (runner *Runner) InvalidateLinkCache() {
+	if runner == nil || runner.cache == nil {
+		return
+	}
+	runner.cache.InvalidateAll()
+}
+
 // AnalyzeAudit fills the audit timing of input from storage, derives the
 // analysis, links it and saves the row. Errors are *RunError values.
 func (runner *Runner) AnalyzeAudit(ctx context.Context, input Input) error {
@@ -92,6 +122,17 @@ func (runner *Runner) AnalyzeAudit(ctx context.Context, input Input) error {
 	if err != nil {
 		return &RunError{Code: ErrorCodeAnalysisFailed, Err: err}
 	}
+	return runner.AnalyzeAuditWithMeta(ctx, meta, input)
+}
+
+// AnalyzeAuditWithMeta runs the full analysis+linking+persistence pipeline
+// using caller-supplied AnalysisAuditMeta (avoiding LoadAnalysisAuditMeta when
+// the parser worker already holds the metadata in memory) and parses Request
+// at most once (zero times when input.RequestRoot is provided).
+func (runner *Runner) AnalyzeAuditWithMeta(ctx context.Context, meta storage.AnalysisAuditMeta, input Input) error {
+	if runner == nil {
+		return &RunError{Code: ErrorCodeAnalysisFailed, Err: errors.New("nil runner")}
+	}
 	input.StartedAtNS = meta.StartedAtNS
 	if meta.EndedAtNS != nil {
 		input.EndedAtNS = *meta.EndedAtNS
@@ -99,28 +140,78 @@ func (runner *Runner) AnalyzeAudit(ctx context.Context, input Input) error {
 	input.FirstEventNS = relativeNS(meta.FirstEventAtNS, meta.StartedAtNS)
 	input.LastEventNS = relativeNS(meta.LastEventAtNS, meta.StartedAtNS)
 
-	analysis, err := Analyze(input, runner.vocab, runner.fp)
+	parsed, err := parseRequest(input, runner.vocab)
 	if err != nil {
 		return &RunError{Code: ErrorCodeAnalysisFailed, Err: err}
 	}
-	identity := IdentifyAgent(input, runner.vocab)
+	analysis := analyzeParsed(input, parsed, runner.vocab, runner.fp)
+	identity := identifyAgentParsed(input, parsed, runner.vocab)
 	analysis.Agent = identity
-	row, err := runner.linker.Link(ctx, LinkInput{
+	linkIn := LinkInput{
 		Meta:         meta,
 		Protocol:     input.Protocol,
 		Analysis:     analysis,
 		Identity:     identity,
 		SpawnPrompts: SpawnPrompts(input, runner.vocab),
-		OpeningHints: OpeningUserHints(input, runner.vocab),
+		OpeningHints: openingUserHintsParsed(parsed, runner.vocab),
 		AnalyzedAtNS: runner.now().UnixNano(),
-	})
+	}
+	row, outcome, err := runner.linker.linkWithCacheOutcome(ctx, linkIn)
 	if err != nil {
 		return &RunError{Code: ErrorCodeAnalysisFailed, Err: err}
 	}
 	if err := runner.store.SaveAnalysis(ctx, row); err != nil {
-		return &RunError{Code: ErrorCodeAnalysisSaveFailed, Err: err}
+		// Defense-in-depth: if retention or archive deletion pruned
+		// analysis_detail_objects before cache invalidation took effect,
+		// invalidate the cache and retry once against the database so missing
+		// detail nodes are re-inserted cleanly.
+		if runner.cache != nil && outcome.usedDetailCache && ctx.Err() == nil && isStaleDetailCacheError(err) {
+			runner.cache.InvalidateAll()
+			row, outcome, err = runner.linker.linkWithCacheOutcome(ctx, linkIn)
+			if err != nil {
+				return &RunError{Code: ErrorCodeAnalysisFailed, Err: err}
+			}
+			if err := runner.store.SaveAnalysis(ctx, row); err != nil {
+				return &RunError{Code: ErrorCodeAnalysisSaveFailed, Err: err}
+			}
+		} else {
+			return &RunError{Code: ErrorCodeAnalysisSaveFailed, Err: err}
+		}
+	}
+	if runner.cache != nil {
+		if outcome.shouldWarm && row.AnalysisSessionID != nil && *row.AnalysisSessionID != "" {
+			runner.cache.WarmSessionSteps(meta.APIKeyFPR, *row.AnalysisSessionID, outcome.warmSteps, outcome.warmHasOlder)
+		}
+		if outcome.step != nil && row.AnalysisSessionID != nil && *row.AnalysisSessionID != "" {
+			runner.cache.RecordSessionStep(meta.APIKeyFPR, *row.AnalysisSessionID, *outcome.step)
+		}
+		if len(meta.APIKeyFPR) != 0 && len(row.AgentNodeFPR) != 0 && len(row.AgentRootFPR) != 0 {
+			runner.cache.RecordAgentRootFPR(meta.APIKeyFPR, row.AgentNodeFPR, row.AgentRootFPR)
+		}
+		if len(row.DetailObjects) > 0 {
+			hashes := make([][]byte, len(row.DetailObjects))
+			for i := range row.DetailObjects {
+				hashes[i] = row.DetailObjects[i].Hash
+			}
+			runner.cache.RecordDetailObjects(hashes)
+		}
 	}
 	return nil
+}
+
+func isStaleDetailCacheError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch storage.ErrorClass(err) {
+	case "postgres_constraint", "sqlite_constraint", "invalid_write":
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "foreign key") ||
+		strings.Contains(msg, "detail_root") ||
+		strings.Contains(msg, "parent_hash") ||
+		strings.Contains(msg, "analysis_detail_objects")
 }
 
 func relativeNS(absolute *int64, startedAtNS int64) *int64 {

@@ -17,6 +17,7 @@ import (
 	archiverunner "llmapi-logger/internal/archive/runner"
 	"llmapi-logger/internal/audit"
 	"llmapi-logger/internal/audit/staging"
+	"llmapi-logger/internal/auditmodel"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/contentpolicy"
 	"llmapi-logger/internal/insights"
@@ -26,6 +27,7 @@ import (
 	"llmapi-logger/internal/orgreport"
 	"llmapi-logger/internal/parser"
 	"llmapi-logger/internal/parser/builtin"
+	"llmapi-logger/internal/parser/handover"
 	"llmapi-logger/internal/proxy"
 	"llmapi-logger/internal/query"
 	"llmapi-logger/internal/retention"
@@ -48,6 +50,7 @@ type App struct {
 	adminServer     *web.Server
 	adminAddress    string
 	parserWorker    *parser.Worker
+	derivedBatcher  *derivedBatcher
 	callerWorker    *newapi.Worker
 	userAgentRules  uaguard.RuleSet
 	contentPolicies contentpolicy.RuleSet
@@ -281,20 +284,122 @@ func uiVocabulary(loaded *insights.Vocabulary) *insights.Vocabulary {
 // installInsights wires the analyzer into the parser worker: it narrows the
 // decrypted request headers to the vocabulary allowlist and links each parsed
 // audit with the analysis fingerprinter.
-func installInsights(worker *parser.Worker, store runtimeStore, cipher security.Cipher, vocabulary *insights.Vocabulary, fingerprints *security.AnalysisFingerprinter) error {
+func installInsights(worker *parser.Worker, store runtimeStore, batcher *derivedBatcher, cipher security.Cipher, vocabulary *insights.Vocabulary, fingerprints *security.AnalysisFingerprinter) error {
 	if worker == nil || vocabulary == nil {
 		return nil
 	}
 	if fingerprints == nil {
 		return errors.New("insights: analysis fingerprinter unavailable")
 	}
-	runner, err := insights.NewRunner(store, cipher, vocabulary, fingerprints)
+	runner, err := insights.NewRunner(wrapAnalysisStore(store, batcher), cipher, vocabulary, fingerprints)
 	if err != nil {
 		return err
+	}
+	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
+	var effectiveCache insights.LinkCache = linkCache
+	if batcher != nil {
+		batcher.SetOnAnalysisPersistFailed(func(auditIDs []string) {
+			linkCache.InvalidateAll()
+			for _, id := range auditIDs {
+				worker.RequeueAnalysis(id)
+			}
+		})
+		effectiveCache = batcher.wrapLinkCache(linkCache)
+	}
+	runner.SetLinkCache(effectiveCache)
+	if prunable, ok := store.(interface{ SetOnAnalysisPruned(func()) }); ok {
+		prunable.SetOnAnalysisPruned(effectiveCache.InvalidateAll)
 	}
 	worker.SetHeaderAllowlist(vocabulary.HeaderAllowlist())
 	worker.SetAnalyzer(runner)
 	return nil
+}
+
+// installInlineFinalizer wires capture version 3 pre-commit inline
+// parse+normalize+verify into the audit manager so normal completed requests
+// commit a verified turn directly without writing raw body chunks to storage.
+func installInlineFinalizer(manager *audit.Manager, store runtimeStore, cipher security.Cipher, worker *parser.Worker, logger *slog.Logger) {
+	installInlineFinalizerWithTimeout(manager, store, cipher, worker, logger, parser.DefaultInlineTimeout)
+}
+
+func installInlineFinalizerWithTimeout(manager *audit.Manager, store runtimeStore, cipher security.Cipher, worker *parser.Worker, logger *slog.Logger, inlineTimeout time.Duration) {
+	if manager == nil || store == nil || cipher == nil || worker == nil {
+		return
+	}
+	if inlineTimeout <= 0 {
+		inlineTimeout = parser.DefaultInlineTimeout
+	}
+	registry := builtin.Registry()
+	metaStore, _ := store.(parser.ObjectMetaStore)
+	objStore, _ := store.(interface {
+		LookupAuditObjects(context.Context, [][]byte, [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error)
+	})
+	manager.SetInlineFinalizer(func(ctx context.Context, auditRecord storage.ParserAudit, evidence *handover.Evidence) audit.InlineResult {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		inlineCtx, cancel := context.WithTimeout(ctx, inlineTimeout)
+		defer cancel()
+		var metaLookup auditmodel.ObjectMetaLookup
+		if metaStore != nil {
+			metaLookup = func(contentHashes, binaryHashes [][]byte) (map[string]auditmodel.StoredContentMeta, map[string]auditmodel.StoredBinaryMeta, error) {
+				return metaStore.LookupAuditObjectMeta(inlineCtx, contentHashes, binaryHashes)
+			}
+		}
+		var fallbackLookup auditmodel.ObjectLookup
+		if objStore != nil {
+			fallbackLookup = func(contentHashes, binaryHashes [][]byte) ([]auditmodel.StoredContent, []auditmodel.StoredBinary, error) {
+				return objStore.LookupAuditObjects(inlineCtx, contentHashes, binaryHashes)
+			}
+		}
+		outcome := parser.InlineParseAndNormalize(inlineCtx, auditRecord, evidence, parser.InlineOptions{
+			Registry:        registry,
+			Cipher:          cipher,
+			HeaderAllowlist: worker.HeaderAllowlist(),
+			MetaLookup:      metaLookup,
+			FallbackLookup:  fallbackLookup,
+			Timeout:         inlineTimeout,
+			Logger:          logger,
+		})
+		if outcome.Fallback {
+			return audit.InlineResult{}
+		}
+		savedStatus := outcome.ParsedAudit.Result.Status
+		input := outcome.Input
+		result := outcome.Result
+		return audit.InlineResult{
+			OK:          true,
+			ParsedAudit: outcome.ParsedAudit,
+			PostCommit: func(meta storage.AnalysisAuditMeta) {
+				if !worker.HasAnalyzers() {
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					return
+				}
+				parser.StripAnalyzedForQueue(&input, &result)
+				charged := parser.AnalyzedPayloadBytes(input, result)
+				if !manager.ReserveMemory(charged) {
+					// Under global memory budget pressure, drop plaintext
+					// immediately and register the audit with the backfill
+					// worker so it is never stranded behind a covered
+					// watermark.
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					worker.RequeueAnalysis(meta.AuditID)
+					worker.RequeueProjectIdentity(meta.AuditID)
+					return
+				}
+				if !worker.SubmitAnalyzedWithRelease(auditRecord, &meta, input, result, savedStatus, func() {
+					clear(input.Request.Data)
+					clear(input.Response.Data)
+					manager.ReleaseMemory(charged)
+				}) {
+					worker.RequeueAnalysis(meta.AuditID)
+					worker.RequeueProjectIdentity(meta.AuditID)
+				}
+			},
+		}
+	})
 }
 
 // New assembles the route matcher, interceptor engine, and reverse proxy.
@@ -427,13 +532,14 @@ func newContextWithStore(ctx context.Context, configuration config.Config, logge
 			_ = runtime.store.Close()
 			return nil, fmt.Errorf("assemble query service: %w", err)
 		}
+		application.derivedBatcher = newDerivedBatcher(runtime.store, logger)
 		application.parserWorker, err = parser.NewWorker(runtime.store, runtime.cipher, builtin.All(), logger)
 		if err != nil {
-			_ = runtime.store.Close()
+			_ = application.closeComponents()
 			return nil, fmt.Errorf("assemble parser worker: %w", err)
 		}
-		if err := installInsights(application.parserWorker, runtime.store, runtime.cipher, vocabulary, runtime.analysisFingerprints); err != nil {
-			_ = runtime.store.Close()
+		if err := installInsights(application.parserWorker, runtime.store, application.derivedBatcher, runtime.cipher, vocabulary, runtime.analysisFingerprints); err != nil {
+			_ = application.closeComponents()
 			return nil, fmt.Errorf("assemble insights analyzer: %w", err)
 		}
 		if vocabulary != nil {
@@ -446,11 +552,12 @@ func newContextWithStore(ctx context.Context, configuration config.Config, logge
 			// The parse does not read back: committed audits go to the worker
 			// with the plaintext their session still holds.
 			runtime.manager.SetHandover(application.parserWorker.Submit)
+			installInlineFinalizer(runtime.manager, runtime.store, runtime.cipher, application.parserWorker, logger)
 		}
 		if newAPIClient != nil {
 			application.callerWorker, err = newapi.NewWorker(runtime.store, newAPIClient, logger)
 			if err != nil {
-				_ = runtime.store.Close()
+				_ = application.closeComponents()
 				return nil, fmt.Errorf("assemble NewAPI caller worker: %w", err)
 			}
 			if runtime.manager != nil {
@@ -463,14 +570,14 @@ func newContextWithStore(ctx context.Context, configuration config.Config, logge
 	if configuration.Insights.Enabled && runtime.store != nil && runtime.cipher != nil {
 		windows, err := models.Load(configuration.Insights.ContextWindows)
 		if err != nil {
-			_ = runtime.store.Close()
+			_ = application.closeComponents()
 			return nil, fmt.Errorf("load insights context windows: %w", err)
 		}
 		// Billing needs the NewAPI management credential; without it every
 		// request is unbilled by construction, which the UI says explicitly.
 		service, err := query.NewInsights(runtime.store, runtime.cipher, windows, newAPIClient != nil, vocabulary.ClientLabels())
 		if err != nil {
-			_ = runtime.store.Close()
+			_ = application.closeComponents()
 			return nil, fmt.Errorf("assemble insights service: %w", err)
 		}
 		insightsService = service
@@ -481,11 +588,11 @@ func newContextWithStore(ctx context.Context, configuration config.Config, logge
 	var orgService web.OrgReports
 	if configuration.OrgReports.Enabled && insightsService != nil {
 		service, err := assembleOrgReports(orgAssembly{
-			ctx: ctx, configuration: configuration, logger: logger, store: runtime.store, cipher: runtime.cipher,
+			ctx: ctx, configuration: configuration, logger: logger, store: runtime.store, batcher: application.derivedBatcher, cipher: runtime.cipher,
 			vocabulary: vocabulary, fingerprints: runtime.analysisFingerprints, worker: application.parserWorker,
 		})
 		if err != nil {
-			_ = runtime.store.Close()
+			_ = application.closeComponents()
 			return nil, fmt.Errorf("assemble org reports: %w", err)
 		}
 		application.orgReports = service
@@ -788,6 +895,9 @@ func (application *App) closeComponents() error {
 			application.parserWorker.Close()
 			application.parserHealthy.Store(false)
 		}
+		if application.derivedBatcher != nil {
+			application.derivedBatcher.Close()
+		}
 		if application.orgReports != nil {
 			application.orgReports.WaitSnapshots()
 		}
@@ -824,6 +934,9 @@ func (application *App) readiness(context.Context) web.ReadyStatus {
 	}
 	if application.parserWorker != nil {
 		status.ParserQueue = application.parserWorker.QueueLength()
+	}
+	if application.derivedBatcher != nil {
+		status.ParserQueue += application.derivedBatcher.Pending()
 	}
 	if application.callerWorker != nil {
 		status.CallerQueue = application.callerWorker.QueueLength()

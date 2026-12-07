@@ -39,6 +39,7 @@ var archiveStampTables = []stampTable{
 	{name: "http_stages", key: []stampColumn{textKey("audit_id"), textKey("stage")}},
 	{name: "http_headers", key: []stampColumn{textKey("audit_id"), textKey("stage"), textKey("kind"), textKey("name"), integerKey("value_index")}},
 	{name: "http_header_blocks", key: []stampColumn{textKey("audit_id")}},
+	{name: "audit_capture_blocks", key: []stampColumn{textKey("audit_id")}},
 	{name: "body_streams", key: []stampColumn{textKey("audit_id"), textKey("stage")}},
 	{name: "body_chunks", key: []stampColumn{textKey("audit_id"), textKey("stage"), integerKey("seq")}},
 	{name: "stream_timelines", key: []stampColumn{textKey("audit_id"), textKey("stage")}},

@@ -39,6 +39,18 @@ func (session *Session) headerBlockLocked() bool {
 	return session.manager != nil && session.manager.captureVersion == storage.CaptureVersion2
 }
 
+// isV3Locked reports whether this session writes capture version 3.
+func (session *Session) isV3Locked() bool {
+	return session.manager != nil && session.manager.captureVersion == storage.CaptureVersion3
+}
+
+// snapshotHeadersModeLocked reports whether this session snapshots raw Header
+// and Trailer fields in memory (capture versions 2 and 3) instead of sealing
+// version 1 per-value header rows.
+func (session *Session) snapshotHeadersModeLocked() bool {
+	return session.manager != nil && session.manager.captureVersion >= storage.CaptureVersion2
+}
+
 // snapshotHeadersLocked keeps the fields of one Header or Trailer map, with
 // the loop legacy uses for per-value rows (headerblock.Snapshot). A stage's
 // Trailers are captured once; legacy would reject a second group of them.
@@ -122,9 +134,22 @@ func (session *Session) sealInboundLocked(stage *stageCapture, record *storage.A
 	return blockShape(0).with(stage), true
 }
 
-// clearHeaderFieldsLocked drops the plaintext Header values once the commit
-// has been answered.
+// sealInboundUserAgentLocked seals only the inbound User-Agent for a capture
+// version 3 BeginAudit (headers and URI are sealed once at Finish).
+func (session *Session) sealInboundUserAgentLocked(stage *stageCapture, record *storage.AuditRecord) {
+	userAgent, err := headerblock.SealUserAgent(session.cipher, session.auditID, headerblock.UserAgentValues(stage.headerFields))
+	if err != nil {
+		session.markStageFaultLocked(stage, "header_encryption_failed")
+	} else {
+		record.UserAgentEnc = userAgent
+	}
+}
+
+// clearHeaderFieldsLocked drops the plaintext Header values and raw request
+// URI once the commit has been answered.
 func (session *Session) clearHeaderFieldsLocked() {
+	clear(session.requestURI)
+	session.requestURI = nil
 	for _, stage := range session.stages {
 		for _, fields := range [2][]headerblock.Field{stage.headerFields, stage.trailerFields} {
 			for _, field := range fields {

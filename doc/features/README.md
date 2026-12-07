@@ -215,3 +215,11 @@ issue #59 第 4 阶段的 P3（设计与实施记录见 [`doc/design/issue-59-st
 - 开启后 retention 的直接删除不再组装。`export_only` 只导出，热库持续增长；`archive_then_delete` 在导出之后做校验后移除。格式定为版本 1 并冻结，每个发布过的版本有一个冻结夹具，当前的读取工具必须能读；试行的版本 0 的包不读，也永远不作为删除的依据。
 - 迁移 008 加目录表，schema 版本 8（[模块 04](04-sqlite-storage-and-migrations.md) §3.10）；旧版本打不开版本 8 的库。主密钥的新建另外要求目录表没有分段、归档目录里没有清单（[模块 09](09-security-encryption-and-redaction.md) §3）。
 - 独立读取工具 `cmd/audit-archive` 只读归档目录，不连数据库：列出、核对、输出明文行、按单条导出的形态导出、拿已知 Key 核对指纹（模块 26 §24）。
+
+Storage v3 与写路径优化（PostgreSQL 迁移 009，schema 版本 9）在不改变对外语义、不丢失任何校验或兼容能力的前提下大幅压低写放大与盘占：
+
+- **采集版本 3 与写一次不可变 `audit_records`**（模块 03 §13.10、模块 04 §3.11、模块 09 §5.5）：PostgreSQL 使用独立 `audit_inflight` 表承接在途准入，终结时一次性插入 `audit_records` 与单行 `audit_capture_blocks`（`meta_bin` 承载未加密阶段/Body/时间线运行元数据，`sealed_enc` 以 `zstd_h1` 密封 Request-URI 与 Header 块，`timeline_enc` 独立密封 SSE 时间线），替代 4 行 `http_stages`、4 行 `body_streams`、`http_header_blocks` 与 `stream_timelines`。`available` 模式下快请求延迟 `BeginAudit`，仅在落暂存或超过 1 秒慢流时才写 `audit_inflight`；`strict` 模式仍同步 fail-closed 准入。
+- **内联终结快路径与单条 `audit_finalized` 完整性事件**（模块 03 §13.10、模块 05 §5.2、模块 09 §7）：未落暂存且满足内联解析条件的请求（含正常完整轮次与已验证的仅请求异常轮次）在提交前直接完成解析、规范化与按侧保留判定，经 `CommitAndFinalizeAudit` 将采集、轮次、内容对象与单条 `audit_finalized` 完整性事件原子落库，普通成功请求不再先写后删 `body_chunks`；不满足条件或内联失败时透明退回 `CommitAudit` 与异步 `parser.Worker`。
+- **紧凑轮次、内联小响应与逐工具去重**（模块 18 §12.1）：`turns.refs_bin` 以二进制打包 `turn_context_ops` 与 `turn_response_items`；不超过 8 KiB 的响应 envelope 直接内联在 `turns.response_envelope_enc`；`content_objects.v3_ref_count` 事务内维护 v3 引用计数；`.tools.v2` 布局把各协议的 `tools[]` 逐条拆为独立 `SlotTools` 内容对象实现跨轮去重。
+- **Zstd 字典压缩、`AID2` 洞察与原生 `pgx` 1-RTT 批量写者**（模块 04 §5.2、模块 09 §4、模块 20）：引入受限内存与并发的 `zstd`、`zstd_h1`、`zstd_j1`（带固定公开合成字典）；上下文洞察明细升级为 `AID2` 分块+小续轮内联增量格式并配合零明文 `MemoryLinkCache` 与零重复反序列化 `AnalyzeParsed`；PostgreSQL 写者改为原生 `pgx` 单 RTT 共享 `pgx.Batch` 管道（健康批次零 `SAVEPOINT`，失败按需退回逐操作隔离），并精简冗余索引、将低基数热表索引转为部分索引。
+- **兼容性**：迁移 009 全部为元数据级 `ALTER TABLE` + `NOT VALID` 约束，不重写旧表；既有的采集版本 1/2 行、`gzip`/`none` 对象、旧 layout、`AID1` 明细与冷归档冻结格式版本 1（模块 26 §8.12、§15）全部原样可读可校验。旧版本二进制打不开 schema 版本 9 的库。

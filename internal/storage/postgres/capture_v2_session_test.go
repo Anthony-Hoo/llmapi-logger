@@ -55,11 +55,22 @@ func typicalV2Drive() v2Drive {
 	}
 }
 
+// v2SessionStore forces audit.Manager to exercise capture version 2 (header
+// block + gzip) even when the underlying PostgreSQL store also supports v3.
+type v2SessionStore struct {
+	audit.Store
+}
+
+func (v2SessionStore) SupportsUnifiedWrite() bool { return true }
+func (v2SessionStore) SupportsHeaderBlock() bool  { return true }
+func (v2SessionStore) SupportsCaptureV3() bool    { return false }
+func (v2SessionStore) SupportsZSTD() bool         { return false }
+
 // runSession drives one request through a real Session as the proxy does,
 // stopping at stopAt. It returns the audit id.
 func runSession(t *testing.T, store audit.Store, cipher security.Cipher, drive v2Drive, stopAt int) string {
 	t.Helper()
-	manager := newTestManager(t, store, cipher, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	manager := newTestManager(t, v2SessionStore{Store: store}, cipher, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ctx := context.Background()
 	inbound := httptest.NewRequest(http.MethodPost, "http://proxy.example.com/v1/chat/completions?trace=x", &fixedReads{data: drive.request, size: 32 << 10})
 	inbound.RequestURI = "/v1/chat/completions?trace=x"

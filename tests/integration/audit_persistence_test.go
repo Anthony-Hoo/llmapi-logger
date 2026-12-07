@@ -23,6 +23,7 @@ import (
 
 	"llmapi-logger/internal/app"
 	"llmapi-logger/internal/bodycodec"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/config"
 	"llmapi-logger/internal/conversation"
 	"llmapi-logger/internal/security"
@@ -447,13 +448,28 @@ func TestAuditPersistsFourEncryptedBodyStages(t *testing.T) {
 		t.Fatalf("owning body chunk stages = %d, want request and response sources only", owningStages)
 	}
 
-	uriAAD, err := security.AAD(audit.auditID, "request_uri")
-	if err != nil {
-		t.Fatalf("build request URI AAD: %v", err)
-	}
-	decryptedURI, err := cipher.Decrypt(uriAAD, audit.requestURIEnc)
-	if err != nil {
-		t.Fatalf("decrypt request URI: %v", err)
+	var decryptedURI []byte
+	if len(audit.requestURIEnc) > 0 {
+		uriAAD, err := security.AAD(audit.auditID, "request_uri")
+		if err != nil {
+			t.Fatalf("build request URI AAD: %v", err)
+		}
+		decryptedURI, err = cipher.Decrypt(uriAAD, audit.requestURIEnc)
+		if err != nil {
+			t.Fatalf("decrypt request URI: %v", err)
+		}
+	} else {
+		var sealedComp int16
+		var sealedLen int32
+		var sealedEnc []byte
+		if err := database.QueryRow(`SELECT sealed_comp, sealed_len, sealed_enc FROM audit_capture_blocks WHERE audit_id = $1`, audit.auditID).
+			Scan(&sealedComp, &sealedLen, &sealedEnc); err != nil {
+			t.Fatalf("read v3 capture block URI: %v", err)
+		}
+		decryptedURI, _, err = captureblock.OpenHeadersAndURI(cipher, audit.auditID, sealedComp, sealedLen, sealedEnc)
+		if err != nil {
+			t.Fatalf("decrypt v3 request URI: %v", err)
+		}
 	}
 	if string(decryptedURI) != requestURI {
 		t.Errorf("decrypted Request-URI = %q, want %q", decryptedURI, requestURI)
@@ -562,6 +578,11 @@ SELECT
 	}
 	if unreachedBodies != 0 || unreachedChunks != 0 {
 		t.Errorf("rejected unreachable body streams/chunks = %d/%d, want 0/0", unreachedBodies, unreachedChunks)
+	}
+	for stageName := range readBodies(t, database, audit.auditID) {
+		if stageName == stageRequestSent || stageName == stageResponseReceived || stageName == stageResponseSent {
+			t.Errorf("rejected audit capture block unexpectedly contains unreached body %q", stageName)
+		}
 	}
 
 	if err := running.stop(); err != nil {
@@ -1091,6 +1112,23 @@ WHERE audit_id = $1
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate audit stages: %v", err)
 	}
+	if len(stages) == 0 {
+		var started int64
+		var metaBin []byte
+		if err := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, auditID).Scan(&started, &metaBin); err == nil {
+			meta, decErr := captureblock.DecodeMeta(auditID, started, metaBin)
+			if decErr != nil {
+				t.Fatalf("decode v3 capture block stages: %v", decErr)
+			}
+			for _, st := range meta.Stages {
+				var sc sql.NullInt64
+				if st.StatusCode != nil {
+					sc = sql.NullInt64{Int64: int64(*st.StatusCode), Valid: true}
+				}
+				stages[st.Stage] = persistedStage{stage: st.Stage, state: st.State, statusCode: sc}
+			}
+		}
+	}
 	return stages
 }
 
@@ -1124,6 +1162,28 @@ WHERE audit_id = $1
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate audit bodies: %v", err)
+	}
+	if len(bodies) == 0 {
+		var started int64
+		var metaBin []byte
+		if err := database.QueryRow(`SELECT a.started_at_ns, b.meta_bin FROM audit_capture_blocks AS b JOIN audit_records AS a USING (audit_id) WHERE a.audit_id = $1`, auditID).Scan(&started, &metaBin); err == nil {
+			meta, decErr := captureblock.DecodeMeta(auditID, started, metaBin)
+			if decErr != nil {
+				t.Fatalf("decode v3 capture block bodies: %v", decErr)
+			}
+			for _, b := range meta.Bodies {
+				bodies[b.Stage] = persistedBody{
+					stage:          b.Stage,
+					sourceStage:    b.SourceStage,
+					observedLength: b.ObservedLength,
+					storedLength:   b.StoredLength,
+					digest:         b.SHA256,
+					hashComplete:   b.HashComplete,
+					eofSeen:        b.EOFSeen,
+					state:          b.State,
+				}
+			}
+		}
 	}
 	return bodies
 }
@@ -1168,7 +1228,16 @@ func assertEncryptedChunks(
 	if err := database.QueryRow(`
 SELECT source_stage FROM body_streams WHERE audit_id = $1 AND stage = $2
 `, auditID, stage).Scan(&sourceStage); err != nil {
-		t.Fatalf("resolve %s chunk source: %v", stage, err)
+		if err == sql.ErrNoRows {
+			bodies := readBodies(t, database, auditID)
+			if b, ok := bodies[stage]; ok && b.sourceStage != "" {
+				sourceStage = b.sourceStage
+			} else {
+				t.Fatalf("resolve %s chunk source: %v", stage, err)
+			}
+		} else {
+			t.Fatalf("resolve %s chunk source: %v", stage, err)
+		}
 	}
 	rows, err := database.Query(`
 SELECT seq, "offset", plaintext_length, encoded_length, compression, data_enc

@@ -13,7 +13,9 @@ import (
 	"sort"
 
 	"llmapi-logger/internal/auditmodel"
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/security"
+	"llmapi-logger/internal/storage"
 )
 
 const (
@@ -46,9 +48,13 @@ func (store *Store) EnableIntegrity(ctx context.Context, masterKey []byte) error
 	if err != nil {
 		return err
 	}
-	if err := verifyIntegrityChain(ctx, store.readerDB, signer); err != nil {
+	lastMAC, err := verifyIntegrityChain(ctx, store.readerDB, signer)
+	if err != nil {
 		store.healthy.Store(false)
 		return err
+	}
+	if store.caches != nil {
+		store.caches.integrity.Seed(lastMAC)
 	}
 	store.integrity.Store(signer)
 	return nil
@@ -101,55 +107,44 @@ type integrityEvent struct {
 }
 
 func appendIntegrityEvent(transaction dbTransaction, signer *security.IntegritySigner, auditID, eventType string, payloadDigest []byte, createdAtNS int64) error {
-	if signer == nil {
-		return nil
-	}
-	var previousMAC []byte
-	err := transaction.QueryRow(`
-SELECT event_mac
-FROM integrity_events
-ORDER BY sequence DESC
-LIMIT 1`).Scan(&previousMAC)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("postgres integrity: read previous event: %w", err)
-	}
-	mac, err := signer.MAC(previousMAC, auditID, eventType, payloadDigest, createdAtNS)
-	if err != nil {
-		return fmt.Errorf("postgres integrity: sign event: %w", err)
-	}
-	if _, err := transaction.Exec(`
-INSERT INTO integrity_events (
-    audit_id, event_type, previous_mac, payload_digest, event_mac, created_at_ns
-) VALUES ($1, $2, $3, $4, $5, $6)`,
-		auditID, eventType, nullableBytes(previousMAC), payloadDigest, mac, createdAtNS,
-	); err != nil {
-		return fmt.Errorf("postgres integrity: insert event: %w", err)
-	}
-	return nil
+	return appendIntegrityEventCached(transaction, nil, signer, auditID, eventType, payloadDigest, createdAtNS)
 }
 
-func verifyIntegrityChain(ctx context.Context, database *sql.DB, signer *security.IntegritySigner) error {
+func verifyIntegrityChain(ctx context.Context, database *sql.DB, signer *security.IntegritySigner) ([]byte, error) {
 	transaction, err := database.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return fmt.Errorf("postgres integrity: begin verification: %w", err)
+		return nil, fmt.Errorf("postgres integrity: begin verification: %w", err)
 	}
 	defer transaction.Rollback()
-	if err := verifyIntegrityChainTransaction(ctx, transaction, signer); err != nil {
-		return err
+	lastMAC, err := verifyIntegrityChainTransactionTail(ctx, transaction, signer)
+	if err != nil {
+		return nil, err
 	}
-	return transaction.Commit()
+	if err := transaction.Commit(); err != nil {
+		return nil, err
+	}
+	return lastMAC, nil
 }
 
 func verifyIntegrityChainTransaction(ctx context.Context, transaction dbTransaction, signer *security.IntegritySigner) error {
+	_, err := verifyIntegrityChainTransactionTail(ctx, transaction, signer)
+	return err
+}
+
+// verifyIntegrityChainTransactionTail streams integrity_events in O(1) RAM,
+// verifies every HMAC link, checks missing-event invariants (accepting v3's
+// single audit_finalized event), and returns the chain's last event_mac so
+// EnableIntegrity can seed integrityTailCache.
+func verifyIntegrityChainTransactionTail(ctx context.Context, transaction dbTransaction, signer *security.IntegritySigner) ([]byte, error) {
 	rows, err := transaction.QueryContext(ctx, `
 SELECT sequence, audit_id, event_type, previous_mac,
        payload_digest, event_mac, created_at_ns
 FROM integrity_events
 ORDER BY sequence`)
 	if err != nil {
-		return fmt.Errorf("postgres integrity: read events: %w", err)
+		return nil, fmt.Errorf("postgres integrity: read events: %w", err)
 	}
-	var events []integrityEvent
+	var previous []byte
 	for rows.Next() {
 		var event integrityEvent
 		if err := rows.Scan(
@@ -162,23 +157,20 @@ ORDER BY sequence`)
 			&event.CreatedAtNS,
 		); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("postgres integrity: scan event: %w", err)
+			return nil, fmt.Errorf("postgres integrity: scan event: %w", err)
 		}
-		events = append(events, event)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("postgres integrity: close events: %w", err)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("postgres integrity: iterate events: %w", err)
-	}
-	var previous []byte
-	for _, event := range events {
 		if !bytes.Equal(event.PreviousMAC, previous) ||
 			!signer.Verify(event.PreviousMAC, event.AuditID, event.EventType, event.PayloadDigest, event.EventMAC, event.CreatedAtNS) {
-			return errors.New("postgres integrity: event chain verification failed")
+			_ = rows.Close()
+			return nil, errors.New("postgres integrity: event chain verification failed")
 		}
 		previous = append(previous[:0], event.EventMAC...)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("postgres integrity: close events: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres integrity: iterate events: %w", err)
 	}
 	var missingCapture int
 	if err := transaction.QueryRowContext(ctx, `
@@ -187,12 +179,12 @@ FROM audit_records AS a
 WHERE a.ended_at_ns IS NOT NULL
   AND NOT EXISTS (
       SELECT 1 FROM integrity_events AS e
-      WHERE e.audit_id = a.audit_id AND e.event_type = 'capture_finalized'
+      WHERE e.audit_id = a.audit_id AND e.event_type IN ('capture_finalized', 'audit_finalized')
   )`).Scan(&missingCapture); err != nil {
-		return fmt.Errorf("postgres integrity: count missing capture events: %w", err)
+		return nil, fmt.Errorf("postgres integrity: count missing capture events: %w", err)
 	}
 	if missingCapture != 0 {
-		return errors.New("postgres integrity: terminal audits are missing capture events")
+		return nil, errors.New("postgres integrity: terminal audits are missing capture events")
 	}
 	var missingSemantic int
 	if err := transaction.QueryRowContext(ctx, `
@@ -200,14 +192,14 @@ SELECT COUNT(*)
 FROM turns AS t
 WHERE NOT EXISTS (
     SELECT 1 FROM integrity_events AS e
-    WHERE e.audit_id = t.audit_id AND e.event_type = 'semantic_compacted'
+    WHERE e.audit_id = t.audit_id AND e.event_type IN ('semantic_compacted', 'audit_finalized')
 )`).Scan(&missingSemantic); err != nil {
-		return fmt.Errorf("postgres integrity: count missing semantic events: %w", err)
+		return nil, fmt.Errorf("postgres integrity: count missing semantic events: %w", err)
 	}
 	if missingSemantic != 0 {
-		return errors.New("postgres integrity: turns are missing semantic events")
+		return nil, errors.New("postgres integrity: turns are missing semantic events")
 	}
-	return nil
+	return bytes.Clone(previous), nil
 }
 
 // payloadTarget is one event the payload pass has to re-derive, carrying the
@@ -415,9 +407,11 @@ func integrityPayloadDigestFor(ctx context.Context, transaction dbTransaction, c
 	case integrityCaptureFinalized:
 		return capturePayloadDigestFor(ctx, transaction, auditID, schema)
 	case integritySemanticCompacted:
-		return semanticPayloadDigest(ctx, transaction, cache, auditID)
+		return semanticPayloadDigestForSchema(ctx, transaction, cache, auditID, schema)
 	case integrityReconstructionFailed:
-		return reconstructionFailurePayloadDigest(ctx, transaction, auditID)
+		return reconstructionFailurePayloadDigestForSchema(ctx, transaction, auditID, schema)
+	case integrityAuditFinalized:
+		return auditFinalizedPayloadDigestV3(ctx, transaction, cache, auditID)
 	default:
 		return nil, errors.New("postgres integrity: unsupported event type")
 	}
@@ -612,6 +606,10 @@ ORDER BY `+stageOrderSQL, auditID)
 // verification path and single-use on the write path; either way the emitted
 // byte sequence is identical, which is what makes the two comparable.
 func semanticPayloadDigest(ctx context.Context, transaction dbTransaction, cache *integrityGraphCache, auditID string) ([]byte, error) {
+	return semanticPayloadDigestForSchema(ctx, transaction, cache, auditID, schemaLive)
+}
+
+func semanticPayloadDigestForSchema(ctx context.Context, transaction dbTransaction, cache *integrityGraphCache, auditID string, schema digestSchema) ([]byte, error) {
 	if cache == nil {
 		cache = newIntegrityGraphCache()
 	}
@@ -625,7 +623,36 @@ func semanticPayloadDigest(ctx context.Context, transaction dbTransaction, cache
 	var requestReconstructionHash, responseReconstructionHash []byte
 	var requestCount, responseCount, createdAt int64
 	var previousResponseID, responseID sql.NullString
-	if err := transaction.QueryRowContext(ctx, `
+	var respEnvComp, respEnvLen sql.NullInt64
+	var respEnvDigest, refsBin []byte
+	var captureVersion, auditStartedAt int64
+	if schema == schemaLive {
+		if err := transaction.QueryRowContext(ctx, `
+SELECT t.turn_id, t.conversation_id, t.request_layout, t.response_layout,
+       t.request_envelope_hash, t.response_envelope_hash,
+       t.request_item_count, t.response_item_count,
+       t.request_sequence_hash, t.response_sequence_hash,
+       t.request_reconstruction_hash, t.response_reconstruction_hash,
+       t.reconstruction_status, t.previous_response_id, t.response_id, t.created_at_ns,
+       t.refs_bin, t.response_envelope_comp, t.response_envelope_len,
+       CASE WHEN octet_length(t.response_envelope_enc) > 0 THEN sha256(t.response_envelope_enc) END,
+       a.capture_version, a.started_at_ns
+FROM turns AS t
+JOIN audit_records AS a ON a.audit_id = t.audit_id
+WHERE t.audit_id = $1`, auditID).Scan(
+			&turnID, &conversationID, &requestLayout, &responseLayout,
+			&requestEnvelopeHash, &responseEnvelopeHash,
+			&requestCount, &responseCount,
+			&requestSequenceHash, &responseSequenceHash,
+			&requestReconstructionHash, &responseReconstructionHash,
+			&reconstructionStatus, &previousResponseID, &responseID, &createdAt,
+			&refsBin, &respEnvComp, &respEnvLen, &respEnvDigest,
+			&captureVersion, &auditStartedAt,
+		); err != nil {
+			return nil, fmt.Errorf("postgres integrity: read semantic turn: %w", err)
+		}
+	} else {
+		if err := transaction.QueryRowContext(ctx, `
 SELECT turn_id, conversation_id, request_layout, response_layout,
        request_envelope_hash, response_envelope_hash,
        request_item_count, response_item_count,
@@ -634,14 +661,15 @@ SELECT turn_id, conversation_id, request_layout, response_layout,
        reconstruction_status, previous_response_id, response_id, created_at_ns
 FROM turns
 WHERE audit_id = $1`, auditID).Scan(
-		&turnID, &conversationID, &requestLayout, &responseLayout,
-		&requestEnvelopeHash, &responseEnvelopeHash,
-		&requestCount, &responseCount,
-		&requestSequenceHash, &responseSequenceHash,
-		&requestReconstructionHash, &responseReconstructionHash,
-		&reconstructionStatus, &previousResponseID, &responseID, &createdAt,
-	); err != nil {
-		return nil, fmt.Errorf("postgres integrity: read semantic turn: %w", err)
+			&turnID, &conversationID, &requestLayout, &responseLayout,
+			&requestEnvelopeHash, &responseEnvelopeHash,
+			&requestCount, &responseCount,
+			&requestSequenceHash, &responseSequenceHash,
+			&requestReconstructionHash, &responseReconstructionHash,
+			&reconstructionStatus, &previousResponseID, &responseID, &createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("postgres integrity: read semantic turn: %w", err)
+		}
 	}
 	for _, value := range []string{turnID, conversationID, requestLayout, responseLayout, reconstructionStatus} {
 		encoder.text(value)
@@ -655,17 +683,29 @@ WHERE audit_id = $1`, auditID).Scan(
 	encoder.nullableText(responseID)
 	encoder.integer(createdAt)
 
-	requestRefs, err := loadRequestRefs(transaction, turnID, cache.refs, make(map[string]bool))
+	requestRefs, err := loadRequestRefsForSchema(transaction, turnID, cache.refs, make(map[string]bool), schema)
 	if err != nil {
 		return nil, err
 	}
-	responseRefs, err := loadResponseRefs(transaction, turnID)
-	if err != nil {
-		return nil, err
+	var responseRefs []auditmodel.ObjectRef
+	if len(refsBin) > 0 {
+		_, responseRefs, err = auditmodel.DecodeTurnRefsWithLimit(refsBin, maxAncestorReferenceRows, maxAncestorReferenceRows)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		responseRefs, err = loadResponseRefsForSchema(transaction, turnID, schemaBaseline)
+		if err != nil {
+			return nil, err
+		}
 	}
 	appendRefsDigest(encoder, "request_ref", requestRefs)
 	appendRefsDigest(encoder, "response_ref", responseRefs)
-	hashes := [][]byte{requestEnvelopeHash, responseEnvelopeHash}
+	inlineResp := respEnvComp.Valid && respEnvLen.Valid && len(respEnvDigest) == 32
+	hashes := [][]byte{requestEnvelopeHash}
+	if !inlineResp {
+		hashes = append(hashes, responseEnvelopeHash)
+	}
 	for _, ref := range requestRefs {
 		hashes = append(hashes, ref.ObjectHash)
 	}
@@ -675,6 +715,14 @@ WHERE audit_id = $1`, auditID).Scan(
 	objects, err := readIntegrityObjects(ctx, transaction, cache, hashes)
 	if err != nil {
 		return nil, err
+	}
+	if inlineResp {
+		inlineObj, err := buildInlineIntegrityObject(responseEnvelopeHash, int16(respEnvComp.Int64), int32(respEnvLen.Int64), respEnvDigest)
+		if err != nil {
+			return nil, err
+		}
+		objects = append(objects, inlineObj)
+		sort.Slice(objects, func(i, j int) bool { return bytes.Compare(objects[i].Hash, objects[j].Hash) < 0 })
 	}
 	objectHashes := make([][]byte, 0, len(objects))
 	for _, object := range objects {
@@ -686,7 +734,9 @@ WHERE audit_id = $1`, auditID).Scan(
 		encoder.integer(object.PlaintextLength)
 		encoder.integer(object.EncodedLength)
 		encoder.field(object.DataDigest)
-		objectHashes = append(objectHashes, object.Hash)
+		if !inlineResp || !bytes.Equal(object.Hash, responseEnvelopeHash) {
+			objectHashes = append(objectHashes, object.Hash)
+		}
 	}
 	if err := appendObjectReferenceDigest(ctx, transaction, encoder, objectHashes); err != nil {
 		return nil, err
@@ -704,6 +754,22 @@ WHERE audit_id = $1`, auditID).Scan(
 		encoder.integer(binary.PlaintextLength)
 		encoder.integer(binary.EncodedLength)
 		encoder.ciphertextDigest(binary.DataDigest)
+	}
+	if schema == schemaLive && captureVersion == storage.CaptureVersion3 {
+		var metaBin, timelineDigest []byte
+		var timelineComp, timelineLen sql.NullInt64
+		if err := transaction.QueryRowContext(ctx, `
+SELECT meta_bin, timeline_comp, timeline_len,
+       CASE WHEN octet_length(timeline_enc) > 0 THEN sha256(timeline_enc) END
+FROM audit_capture_blocks WHERE audit_id = $1`, auditID).Scan(&metaBin, &timelineComp, &timelineLen, &timelineDigest); err != nil {
+			return nil, err
+		}
+		meta, err := captureblock.DecodeMeta(auditID, auditStartedAt, metaBin)
+		if err != nil {
+			return nil, err
+		}
+		appendV3CaptureRetentionAndTimeline(encoder, meta, timelineComp, timelineLen, timelineDigest)
+		return encoder.sum(), nil
 	}
 	retentionRows, err := transaction.QueryContext(ctx, `
 SELECT b.stage, b.retention_state, b.stream_event_count,
@@ -750,10 +816,37 @@ END`, auditID)
 }
 
 func reconstructionFailurePayloadDigest(ctx context.Context, transaction dbTransaction, auditID string) ([]byte, error) {
+	return reconstructionFailurePayloadDigestForSchema(ctx, transaction, auditID, schemaLive)
+}
+
+func reconstructionFailurePayloadDigestForSchema(ctx context.Context, transaction dbTransaction, auditID string, schema digestSchema) ([]byte, error) {
 	encoder := newDigestEncoder(reconstructionFailureDomain)
 	encoder.text(auditID)
-	if err := appendParsedResultDigest(ctx, transaction, encoder, auditID); err != nil {
-		return nil, err
+	if schema == schemaLive {
+		var captureVersion, startedAt int64
+		var metaBin []byte
+		if err := appendParsedResultDigestWithV3(ctx, transaction, encoder, auditID, &captureVersion, &startedAt, &metaBin); err != nil {
+			return nil, err
+		}
+		if captureVersion == storage.CaptureVersion3 {
+			meta, err := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+			if err != nil {
+				return nil, err
+			}
+			for _, body := range meta.Bodies {
+				encoder.text(body.Stage)
+				encoder.integer(body.ObservedLength)
+				encoder.field(body.SHA256)
+				encoder.text(body.State)
+				encoder.text(body.RetentionState)
+				encoder.nullableText(nullableStringFromPtr(body.ErrorCode))
+			}
+			return encoder.sum(), nil
+		}
+	} else {
+		if err := appendParsedResultDigest(ctx, transaction, encoder, auditID); err != nil {
+			return nil, err
+		}
 	}
 	rows, err := transaction.QueryContext(ctx, `
 SELECT stage, observed_length, sha256, state, retention_state, error_code
@@ -783,6 +876,53 @@ ORDER BY `+stageOrderSQL, auditID)
 		return nil, err
 	}
 	return encoder.sum(), nil
+}
+
+func appendParsedResultDigestWithV3(ctx context.Context, transaction dbTransaction, encoder *digestEncoder, auditID string, captureVersion, startedAt *int64, metaBin *[]byte) error {
+	var parserName, parserVersion, status string
+	var requestModel, responseModel, responseID, errorType, errorCode sql.NullString
+	var requestedStream, observedStream, usageInput, usageOutput, usageTotal sql.NullInt64
+	var messageCount, toolCallCount, hasToolCall sql.NullInt64
+	var parsedJSONDigest []byte
+	var parsedAt int64
+	if err := transaction.QueryRowContext(ctx, `
+SELECT p.parser_name, p.parser_version, p.status, p.request_model, p.response_model,
+       p.requested_stream, p.observed_stream, p.response_id, p.usage_input,
+       p.usage_output, p.usage_total, p.error_type, p.error_code, p.message_count,
+       p.tool_call_count, p.has_tool_call,
+       CASE WHEN octet_length(p.parsed_json_enc) > 0 THEN sha256(p.parsed_json_enc) END,
+       p.parsed_at_ns, a.capture_version, a.started_at_ns, b.meta_bin
+FROM parsed_results AS p
+JOIN audit_records AS a ON a.audit_id = p.audit_id
+LEFT JOIN audit_capture_blocks AS b ON b.audit_id = p.audit_id
+WHERE p.audit_id = $1`, auditID).Scan(
+		&parserName, &parserVersion, &status, &requestModel, &responseModel,
+		&requestedStream, &observedStream, &responseID, &usageInput,
+		&usageOutput, &usageTotal, &errorType, &errorCode, &messageCount,
+		&toolCallCount, &hasToolCall, &parsedJSONDigest, &parsedAt,
+		captureVersion, startedAt, metaBin,
+	); err != nil {
+		return fmt.Errorf("postgres integrity: read parsed result: %w", err)
+	}
+	encoder.text(parserName)
+	encoder.text(parserVersion)
+	encoder.text(status)
+	encoder.nullableText(requestModel)
+	encoder.nullableText(responseModel)
+	encoder.nullableInteger(requestedStream)
+	encoder.nullableInteger(observedStream)
+	encoder.nullableText(responseID)
+	encoder.nullableInteger(usageInput)
+	encoder.nullableInteger(usageOutput)
+	encoder.nullableInteger(usageTotal)
+	encoder.nullableText(errorType)
+	encoder.nullableText(errorCode)
+	encoder.nullableInteger(messageCount)
+	encoder.nullableInteger(toolCallCount)
+	encoder.nullableInteger(hasToolCall)
+	encoder.ciphertextDigest(parsedJSONDigest)
+	encoder.integer(parsedAt)
+	return nil
 }
 
 func appendParsedResultDigest(ctx context.Context, transaction dbTransaction, encoder *digestEncoder, auditID string) error {

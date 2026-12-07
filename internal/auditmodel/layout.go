@@ -65,13 +65,20 @@ var layouts = map[string]layoutSpec{
 	LayoutNone:           {kind: layoutEnvelope},
 	LayoutMarkerEnvelope: {kind: layoutMarkers},
 
-	LayoutOpenAIChatRequest: slots(slotRule{SlotMessages, slotArray}),
+	LayoutOpenAIChatRequest:      slots(slotRule{SlotMessages, slotArray}),
+	LayoutOpenAIChatRequestTools: slots(slotRule{SlotMessages, slotArray}, slotRule{SlotTools, slotArray}),
 	LayoutOpenAIResponsesRequestArray: slots(
 		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotArray}),
 	LayoutOpenAIResponsesRequestSingle: slots(
 		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotOne}),
 	LayoutOpenAIResponsesRequestNone: slots(
 		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotAbsent}),
+	LayoutOpenAIResponsesRequestArrayTools: slots(
+		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotArray}, slotRule{SlotTools, slotArray}),
+	LayoutOpenAIResponsesRequestSingleTools: slots(
+		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotOne}, slotRule{SlotTools, slotArray}),
+	LayoutOpenAIResponsesRequestNoneTools: slots(
+		slotRule{SlotInstructions, slotOptional}, slotRule{SlotInput, slotAbsent}, slotRule{SlotTools, slotArray}),
 	LayoutOpenAICompletionsPromptArray:  slots(slotRule{SlotPrompt, slotArray}),
 	LayoutOpenAICompletionsPromptSingle: slots(slotRule{SlotPrompt, slotOne}),
 	LayoutOpenAIStreamResponse:          {kind: layoutSlots, slots: []slotRule{{SlotAggregate, slotArray}}, stream: true},
@@ -82,6 +89,12 @@ var layouts = map[string]layoutSpec{
 		slotRule{SlotMessages, slotArray}, slotRule{SlotSystem, slotOne}),
 	LayoutAnthropicMessagesRequestSystemArray: slots(
 		slotRule{SlotMessages, slotArray}, slotRule{SlotSystem, slotArray}),
+	LayoutAnthropicMessagesRequestSystemNoneTools: slots(
+		slotRule{SlotMessages, slotArray}, slotRule{SlotSystem, slotAbsent}, slotRule{SlotTools, slotArray}),
+	LayoutAnthropicMessagesRequestSystemSingleTools: slots(
+		slotRule{SlotMessages, slotArray}, slotRule{SlotSystem, slotOne}, slotRule{SlotTools, slotArray}),
+	LayoutAnthropicMessagesRequestSystemArrayTools: slots(
+		slotRule{SlotMessages, slotArray}, slotRule{SlotSystem, slotArray}, slotRule{SlotTools, slotArray}),
 	// The stream layouts below hold the event description, summary and
 	// residue in the envelope, and under its aggregate key the folded
 	// provider body split the way the non-stream response is: the body's
@@ -95,6 +108,10 @@ var layouts = map[string]layoutSpec{
 		slotRule{SlotContents, slotArray}, slotRule{SlotSystemInstruction, slotAbsent}),
 	LayoutGeminiRequestSystemSingle: slots(
 		slotRule{SlotContents, slotArray}, slotRule{SlotSystemInstruction, slotOne}),
+	LayoutGeminiRequestSystemNoneTools: slots(
+		slotRule{SlotContents, slotArray}, slotRule{SlotSystemInstruction, slotAbsent}, slotRule{SlotTools, slotArray}),
+	LayoutGeminiRequestSystemSingleTools: slots(
+		slotRule{SlotContents, slotArray}, slotRule{SlotSystemInstruction, slotOne}, slotRule{SlotTools, slotArray}),
 }
 
 // SlotTools holds the tool definitions a Responses stream's terminal
@@ -132,27 +149,54 @@ func LayoutNames() []string {
 // Assemble rebuilds the normalized provider value without restoring binary
 // bytes. Binary markers remain in place for independent verification/query use.
 func Assemble(layout string, envelope any, items []Item) (any, error) {
-	cloned, err := CloneJSON(envelope)
-	if err != nil {
-		return nil, err
+	return assemble(layout, envelope, items, true)
+}
+
+// AssembleForVerification borrows immutable decoded item values. The caller must
+// only serialize/hash the result, never mutate it. This avoids a JSON encode /
+// decode round-trip per historical item while preserving the canonical result.
+func AssembleForVerification(layout string, envelope any, items []Item) (any, error) {
+	return assemble(layout, envelope, items, false)
+}
+
+func assemble(layout string, envelope any, items []Item, copyItems bool) (any, error) {
+	spec, known := layouts[layout]
+	if !known {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedLayout, layout)
+	}
+	var cloned any
+	var err error
+	if !copyItems && spec.kind == layoutSlots {
+		// For slot-based verification, only the top-level map gets slot keys
+		// assigned; nested envelope values are read-only and never mutated.
+		if envMap, ok := envelope.(map[string]any); ok {
+			cloned = ShallowCloneMap(envMap)
+		} else {
+			cloned = envelope
+		}
+	} else {
+		cloned, err = CloneJSON(envelope)
+		if err != nil {
+			return nil, err
+		}
 	}
 	values := make([]any, len(items))
 	for index, item := range items {
+		if !copyItems {
+			values[index] = item.Value
+			continue
+		}
 		values[index], err = CloneJSON(item.Value)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	spec, known := layouts[layout]
-	if !known {
-		return nil, fmt.Errorf("%w: %s", ErrUnsupportedLayout, layout)
-	}
 	switch spec.kind {
 	case layoutEnvelope:
 		return cloned, nil
 	case layoutMarkers:
-		return replaceItemMarkers(cloned, values)
+		return replaceMarkers(cloned, values, copyItems)
 	}
 	root, _ := cloned.(map[string]any)
 	if root == nil {
@@ -195,6 +239,10 @@ func valuesForSlot(items []Item, values []any, slot string) []any {
 }
 
 func replaceItemMarkers(value any, items []any) (any, error) {
+	return replaceMarkers(value, items, true)
+}
+
+func replaceMarkers(value any, items []any, copyItems bool) (any, error) {
 	switch typed := value.(type) {
 	case map[string]any:
 		if len(typed) == 1 {
@@ -203,11 +251,14 @@ func replaceItemMarkers(value any, items []any) (any, error) {
 				if !ok || index < 0 || index >= len(items) {
 					return nil, ErrReconstruction
 				}
+				if !copyItems {
+					return items[index], nil
+				}
 				return CloneJSON(items[index])
 			}
 		}
 		for key, child := range typed {
-			replaced, err := replaceItemMarkers(child, items)
+			replaced, err := replaceMarkers(child, items, copyItems)
 			if err != nil {
 				return nil, err
 			}
@@ -216,7 +267,7 @@ func replaceItemMarkers(value any, items []any) (any, error) {
 		return typed, nil
 	case []any:
 		for index, child := range typed {
-			replaced, err := replaceItemMarkers(child, items)
+			replaced, err := replaceMarkers(child, items, copyItems)
 			if err != nil {
 				return nil, err
 			}

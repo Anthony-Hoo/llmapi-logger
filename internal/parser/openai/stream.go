@@ -56,6 +56,11 @@ func isDone(event streamevidence.Event) bool {
 	return event.Object == nil && strings.TrimSpace(string(event.Data)) == "[DONE]"
 }
 
+type cachedStream struct {
+	events []base.SSEEvent
+	fold   streamFold
+}
+
 // foldChatStream folds Chat Completions or Completions chunks into the
 // non-stream body: chunk fields keep their last reported value, choices are
 // keyed by index, delta text and tool-call names and arguments are
@@ -63,6 +68,10 @@ func isDone(event streamevidence.Event) bool {
 // The body's object stays the chunk's.
 func foldChatStream(events []base.SSEEvent) streamFold {
 	decoded, markerErr := streamevidence.DecodeEvents(events)
+	return foldChatStreamDecoded(decoded, markerErr)
+}
+
+func foldChatStreamDecoded(decoded []streamevidence.Event, markerErr error) streamFold {
 	fold := streamFold{body: map[string]any{}, residue: streamevidence.NewResidue(), problem: markerErr}
 	choices := make(map[int]*chatChoice)
 	choice := func(index int) *chatChoice {
@@ -490,6 +499,10 @@ func responsesTargetOf(root map[string]any, kind responsesEvent) (responsesTarge
 // part, delta and done events. Every event is then compared with the body.
 func foldResponsesStream(events []base.SSEEvent) streamFold {
 	decoded, markerErr := streamevidence.DecodeEvents(events)
+	return foldResponsesStreamDecoded(decoded, markerErr)
+}
+
+func foldResponsesStreamDecoded(decoded []streamevidence.Event, markerErr error) streamFold {
 	fold := streamFold{body: map[string]any{}, residue: streamevidence.NewResidue(), problem: markerErr}
 	items := map[int][]responsesPiece{}
 	parts := map[responsesTarget][]responsesPiece{}

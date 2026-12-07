@@ -41,7 +41,7 @@ func requireArchiveCatalog(t *testing.T, db rowQueryer, present bool) {
 func TestFreshStoreEndsAtVersionEightWithArchiveCatalog(t *testing.T) {
 	ctx := context.Background()
 	store, _ := openTestStore(t)
-	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, store.readerDB), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	requireArchiveCatalog(t, store.readerDB, true)
 
 	// No catalog table references an archived table: an archived audit is
@@ -150,8 +150,10 @@ func TestMigrationEightUpgradesVersionSevenDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	if _, err := admin.ExecContext(ctx, rollbackToSchemaSevenSQL); err != nil {
-		t.Fatalf("documented rollback SQL: %v", err)
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL} {
+		if _, err := admin.ExecContext(ctx, rollback); err != nil {
+			t.Fatalf("documented rollback SQL: %v", err)
+		}
 	}
 	versions := appliedSchemaVersions(t, admin)
 	requireVersions(t, versions, 1, 2, 3, 4, 5, 6, 7)
@@ -191,7 +193,7 @@ func TestMigrationEightUpgradesVersionSevenDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open version 7 database: %v", err)
 	}
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	requireArchiveCatalog(t, admin, true)
 	if after := relationFiles(t, admin, tables...); !slices.Equal(beforeFiles, after) {
 		t.Fatalf("relation files before %v, after %v", beforeFiles, after)
@@ -219,14 +221,16 @@ func TestMigrationEightUpgradesVersionSevenDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if after := rowVersions(); !slices.Equal(beforeRows, after) {
 		t.Fatalf("reopening rewrote rows")
 	}
 
 	// The rollback, then the upgrade again.
-	if _, err := admin.ExecContext(ctx, rollbackToSchemaSevenSQL); err != nil {
-		t.Fatalf("rollback after upgrade: %v", err)
+	for _, rollback := range []string{rollbackToSchemaEightSQL, rollbackToSchemaSevenSQL} {
+		if _, err := admin.ExecContext(ctx, rollback); err != nil {
+			t.Fatalf("rollback after upgrade: %v", err)
+		}
 	}
 	requireArchiveCatalog(t, admin, false)
 	again, err := Open(ctx, dsn)
@@ -234,7 +238,7 @@ func TestMigrationEightUpgradesVersionSevenDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again.Close()
-	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8)
+	requireVersions(t, appliedSchemaVersions(t, admin), 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	if err := again.EnableIntegrity(ctx, v2TestKey); err != nil {
 		t.Fatal(err)
 	}

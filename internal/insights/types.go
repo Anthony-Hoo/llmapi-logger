@@ -180,6 +180,18 @@ type Input struct {
 	// describe this response (already decoded from SSE); the request side is
 	// re-read from Request because the DTO drops tool definitions and media.
 	Conversation *conversation.Conversation
+	// RequestRoot is an optional pre-decoded JSON object of Request supplied
+	// by the parser to avoid re-unmarshaling large request bodies. When nil,
+	// Request is decoded from JSON as before. Callers must not mutate it
+	// concurrently while Analyze runs.
+	RequestRoot map[string]any
+	// ResponseRoot is an optional pre-decoded JSON object of a non-streaming
+	// or folded response supplied by the parser. When non-nil, stop-reason
+	// extraction reads it directly instead of re-parsing Response.
+	ResponseRoot map[string]any
+	// SkipResponseReparse, when true, avoids re-scanning raw SSE Response
+	// bytes and uses ResponseRoot / StopReason directly.
+	SkipResponseReparse bool
 }
 
 // Fingerprinter produces keyed, non-reversible 32-byte tags. Implementations

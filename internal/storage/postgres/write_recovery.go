@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"llmapi-logger/internal/captureblock"
 	"llmapi-logger/internal/storage"
 )
 
@@ -25,6 +26,7 @@ type captureRecovery struct {
 	marked  bool
 	stages  [4]captureStageLoss
 	finish  *AuditFinish
+	record  *AuditRecord // non-secret metadata for v3 deferred-BeginAudit recovery
 	barrier uint64
 	// staged refers to the staged chunks of a commit that failed for good
 	// (storage.StagedChunkHolder): file positions, never ciphertext.
@@ -154,11 +156,26 @@ func (store *Store) rememberFailedWrite(request writeRequest, barrier uint64) {
 			}
 		}
 		remember(v.Finish.AuditID, "", false, false, 0, &v.Finish)
-		if holder, ok := v.Chunks.(storage.StagedChunkHolder); ok {
-			if entry, exists := store.recoveries[v.Finish.AuditID]; exists {
-				entry.staged = holder
-				store.recoveries[v.Finish.AuditID] = entry
+		if entry, exists := store.recoveries[v.Finish.AuditID]; exists {
+			if v.Record != nil {
+				rec := cloneAuditRecord(*v.Record)
+				entry.record = &rec
 			}
+			if holder, ok := v.Chunks.(storage.StagedChunkHolder); ok {
+				entry.staged = holder
+			}
+			store.recoveries[v.Finish.AuditID] = entry
+		}
+	case writeCommitAndFinalize:
+		v := request.data.(*commitAndFinalizeWrite)
+		remember(v.Finish.AuditID, "", false, false, 0, &v.Finish)
+		if entry, exists := store.recoveries[v.Finish.AuditID]; exists {
+			rec := cloneAuditRecord(v.Record)
+			entry.record = &rec
+			if holder, ok := v.Chunks.(storage.StagedChunkHolder); ok {
+				entry.staged = holder
+			}
+			store.recoveries[v.Finish.AuditID] = entry
 		}
 	}
 	store.recoveryPending.Store(int32(len(store.recoveries)))
@@ -211,7 +228,19 @@ func (store *Store) recoverCaptureWrites() {
 		store.recoveryFailed(err)
 		return
 	}
-	defer tx.Rollback()
+	var tailSnap integrityTailSnapshot
+	if store.caches != nil {
+		tailSnap = store.caches.integrity.Snapshot()
+	}
+	txCommitted := false
+	defer func() {
+		if !txCommitted {
+			_ = tx.Rollback()
+			if store.caches != nil {
+				store.caches.integrity.Restore(tailSnap)
+			}
+		}
+	}()
 	done := make(map[string]bool)
 	wrote := false
 	for _, id := range ids {
@@ -219,11 +248,18 @@ func (store *Store) recoverCaptureWrites() {
 			store.recoveryFailed(err)
 			return
 		}
+		var entryTailSnap integrityTailSnapshot
+		if store.caches != nil {
+			entryTailSnap = store.caches.integrity.Snapshot()
+		}
 		entry := entries[id]
 		before := tx.mutations
 		finished, err := store.recoverCaptureEntry(tx, id, entry)
 		if err != nil {
 			store.recoveryFailed(err)
+			if store.caches != nil {
+				store.caches.integrity.Restore(entryTailSnap)
+			}
 			if !canIsolateWriteError(err) {
 				return
 			}
@@ -244,6 +280,12 @@ func (store *Store) recoverCaptureWrites() {
 	if err := tx.Commit(); err != nil {
 		store.recoveryFailed(err)
 		return
+	}
+	txCommitted = true
+	for id, finished := range done {
+		if finished {
+			delete(store.inflightIDs, id)
+		}
 	}
 	store.recoveryMu.Lock()
 	completed := 0
@@ -299,7 +341,7 @@ func (store *Store) recoverCaptureEntry(tx dbTransaction, id string, entry captu
 	var ended sql.NullInt64
 	if err := tx.QueryRow("SELECT ended_at_ns FROM audit_records WHERE audit_id=$1", id).Scan(&ended); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return true, nil
+			return store.recoverV3InflightEntry(tx, id, entry)
 		}
 		return false, err
 	}
@@ -345,10 +387,158 @@ WHERE audit_id=$3 AND stage=$4`, loss.observed, loss.chunk, id, captureStageName
 		}
 	}
 	finish := cloneAuditFinish(*entry.finish)
-	if err := finishAudit(tx, &finish, store.integrity.Load(), legacyDedup); err != nil {
+	if err := finishAudit(tx, store.caches, &finish, store.integrity.Load(), legacyDedup); err != nil {
 		return false, fmt.Errorf("postgres: recover finalization: %w", err)
 	}
 	return true, nil
+}
+
+// recoverV3InflightEntry finalizes a failed capture v3 audit whose start row
+// lives in audit_inflight (or was deferred in available mode and remembered in
+// entry.record) into audit_records + audit_capture_blocks + recovered staged
+// body_chunks + capture_finalized integrity event.
+func (store *Store) recoverV3InflightEntry(tx dbTransaction, id string, entry captureRecovery) (bool, error) {
+	var rec AuditRecord
+	var inStarted int64
+	var payload []byte
+	inErr := tx.QueryRow(`SELECT started_at_ns, payload_bin FROM audit_inflight WHERE audit_id = $1`, id).Scan(&inStarted, &payload)
+	switch {
+	case inErr == nil:
+		decoded, err := decodeInflightPayload(id, inStarted, payload)
+		if err != nil {
+			return false, err
+		}
+		rec = decoded
+	case errors.Is(inErr, sql.ErrNoRows):
+		if entry.record == nil || storage.EffectiveCaptureVersion(entry.record.CaptureVersion) != CaptureVersion3 {
+			return true, nil
+		}
+		rec = *entry.record
+	default:
+		return false, inErr
+	}
+	if entry.finish == nil {
+		return true, nil
+	}
+	if entry.barrier > store.processedSequence {
+		return false, nil
+	}
+	finish := cloneAuditFinish(*entry.finish)
+	finish.CaptureStatus = CaptureFailed
+	code := "capture_write_failed"
+	finish.ErrorCode = &code
+	if finish.ForwardStatus == ForwardRejected {
+		finish.ParseStatus = ParseSkipped
+	} else {
+		finish.ParseStatus = ParsePending
+	}
+	if err := insertFinalV3AuditRecordSQL(tx, rec, finish, finish.ParseStatus); err != nil {
+		return false, fmt.Errorf("postgres: recover v3 audit record: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM audit_inflight WHERE audit_id = $1`, id); err != nil {
+		return false, fmt.Errorf("postgres: delete recovered v3 inflight: %w", err)
+	}
+	if entry.staged != nil {
+		if err := store.insertRecoveredStagedV3(tx, id, entry.staged); err != nil {
+			return false, err
+		}
+	}
+	blk, err := buildRecoveredV3CaptureBlock(tx, id, rec.StartedAtNS, "capture_storage_failed")
+	if err != nil {
+		return false, err
+	}
+	if err := insertV3CaptureBlockSQL(tx, id, blk); err != nil {
+		return false, err
+	}
+	payloadDigest, err := capturePayloadDigestFor(context.Background(), tx, id, schemaLive)
+	if err != nil {
+		return false, err
+	}
+	if err := appendIntegrityEventCached(tx, store.caches, store.integrity.Load(), id, integrityCaptureFinalized, payloadDigest, finish.EndedAtNS); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (store *Store) holdV3Record(auditID string, rec *AuditRecord) {
+	if rec == nil || storage.EffectiveCaptureVersion(rec.CaptureVersion) != CaptureVersion3 {
+		return
+	}
+	owned := cloneAuditRecord(*rec)
+	store.recoveryMu.Lock()
+	defer store.recoveryMu.Unlock()
+	if entry, exists := store.recoveries[auditID]; exists {
+		entry.record = &owned
+		store.recoveries[auditID] = entry
+	}
+}
+
+func (store *Store) insertRecoveredStagedV3(tx dbTransaction, auditID string, holder storage.StagedChunkHolder) error {
+	if _, err := tx.Exec("SAVEPOINT capture_staged"); err != nil {
+		return err
+	}
+	result, err := insertStagedChunksV3(tx, auditID, holder.StagedChunks())
+	if err != nil {
+		if !canIsolateWriteError(err) {
+			return err
+		}
+		if _, rollbackErr := tx.Exec("ROLLBACK TO capture_staged"); rollbackErr != nil {
+			return rollbackErr
+		}
+	}
+	if err != nil || result.Incomplete() {
+		if store.stagedNotRecovered == nil {
+			store.stagedNotRecovered = make(map[string]bool)
+		}
+		store.stagedNotRecovered[auditID] = true
+	}
+	_, err = tx.Exec("RELEASE capture_staged")
+	return err
+}
+
+func buildRecoveredV3CaptureBlock(tx dbTransaction, auditID string, startedAtNS int64, errCode string) (CaptureBlock, error) {
+	rows, err := tx.Query(`
+SELECT stage, COUNT(*), COALESCE(SUM(plaintext_length), 0)
+FROM body_chunks
+WHERE audit_id = $1
+GROUP BY stage
+ORDER BY `+stageOrderSQL, auditID)
+	if err != nil {
+		return CaptureBlock{}, fmt.Errorf("postgres writer: summarize recovered v3 chunks: %w", err)
+	}
+	var bodies []storage.BodyStream
+	for rows.Next() {
+		var stage string
+		var count, storedLen int64
+		if err := rows.Scan(&stage, &count, &storedLen); err != nil {
+			_ = rows.Close()
+			return CaptureBlock{}, fmt.Errorf("postgres writer: scan recovered v3 chunks: %w", err)
+		}
+		ec := errCode
+		bodies = append(bodies, storage.BodyStream{
+			Stage:          stage,
+			SourceStage:    stage,
+			ObservedLength: storedLen,
+			StoredLength:   storedLen,
+			State:          StageStatePartial,
+			RetentionState: RetentionFull,
+			ChunkCount:     count,
+			ErrorCode:      &ec,
+		})
+	}
+	if err := closeRows(rows); err != nil {
+		return CaptureBlock{}, fmt.Errorf("postgres writer: close recovered v3 chunks: %w", err)
+	}
+	metaBin, err := captureblock.EncodeMeta(startedAtNS, captureblock.Meta{Bodies: bodies})
+	if err != nil {
+		return CaptureBlock{}, fmt.Errorf("postgres writer: encode recovered v3 meta: %w", err)
+	}
+	return CaptureBlock{
+		MetaBin:    metaBin,
+		SealedComp: 0,
+		SealedLen:  0,
+		SealedEnc:  []byte{},
+	}, nil
 }
 
 // holdStaged attaches the staged chunks of a commit that failed for good to

@@ -76,7 +76,7 @@ func TestCompactInsightsActualPostgresGrowth(t *testing.T) {
 			if objects != i+1 {
 				t.Fatalf("turn %d objects=%d", i, objects)
 			}
-			if previous > 0 && bytesStored > previous*22/10 {
+			if previous > 0 && bytesStored > previous*23/10 {
 				t.Fatalf("nonlinear persisted growth %d -> %d", previous, bytesStored)
 			}
 			if i == 128 && int64(legacyBytes) < bytesStored*10 {

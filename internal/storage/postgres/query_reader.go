@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"llmapi-logger/internal/captureblock"
 )
 
 // ListAudits reads only the narrow columns needed by the audit list. limit is
@@ -256,31 +258,49 @@ WHERE a.audit_id = ` + parameter(len(arguments)+1))
 		}
 		return AuditQueryDetail{}, fmt.Errorf("postgres: read query detail: %w", err)
 	}
-	if full {
-		if err := transaction.QueryRowContext(ctx, `
+	if detail.Audit.CaptureVersion == CaptureVersion3 {
+		captureBlock, err := readCaptureBlock(ctx, transaction, auditID)
+		if err != nil {
+			return AuditQueryDetail{}, err
+		}
+		if captureBlock != nil {
+			meta, err := captureblock.DecodeMeta(auditID, detail.Audit.StartedAtNS, captureBlock.MetaBin)
+			if err != nil {
+				return AuditQueryDetail{}, fmt.Errorf("postgres: decode capture v3 detail meta: %w", err)
+			}
+			detail.Stages = stagesFromCaptureMeta(auditID, meta)
+			detail.Bodies = meta.Bodies
+			if full {
+				detail.CaptureBlock = captureBlock
+			}
+		}
+	} else {
+		if full {
+			if err := transaction.QueryRowContext(ctx, `
 SELECT request_uri_enc
 FROM audit_records
 WHERE audit_id = $1`, auditID).Scan(&detail.RequestURIEnc); err != nil {
-			return AuditQueryDetail{}, fmt.Errorf("postgres: read encrypted request URI: %w", err)
+				return AuditQueryDetail{}, fmt.Errorf("postgres: read encrypted request URI: %w", err)
+			}
+			detail.RequestURIEnc = cloneBytes(detail.RequestURIEnc)
 		}
-		detail.RequestURIEnc = cloneBytes(detail.RequestURIEnc)
-	}
-	if detail.Stages, err = readStages(ctx, transaction, auditID); err != nil {
-		return AuditQueryDetail{}, err
-	}
-	if full {
-		// Both forms are read whatever capture_version says, so
-		// headerblock.Expand sees a version 1 audit with a block, or a
-		// version 2 audit with header rows, and rejects it.
-		if detail.Headers, err = readHeaderEvidence(ctx, transaction, auditID); err != nil {
+		if detail.Stages, err = readStages(ctx, transaction, auditID); err != nil {
 			return AuditQueryDetail{}, err
 		}
-		if detail.HeaderBlock, err = readHeaderBlockEvidence(ctx, transaction, auditID); err != nil {
+		if full {
+			// Both forms are read whatever capture_version says, so
+			// headerblock.Expand sees a version 1 audit with a block, or a
+			// version 2 audit with header rows, and rejects it.
+			if detail.Headers, err = readHeaderEvidence(ctx, transaction, auditID); err != nil {
+				return AuditQueryDetail{}, err
+			}
+			if detail.HeaderBlock, err = readHeaderBlockEvidence(ctx, transaction, auditID); err != nil {
+				return AuditQueryDetail{}, err
+			}
+		}
+		if detail.Bodies, err = readBodies(ctx, transaction, auditID); err != nil {
 			return AuditQueryDetail{}, err
 		}
-	}
-	if detail.Bodies, err = readBodies(ctx, transaction, auditID); err != nil {
-		return AuditQueryDetail{}, err
 	}
 	if full {
 		if detail.ParsedResult, err = readParsedResultSummary(ctx, transaction, auditID); err != nil {
@@ -376,6 +396,45 @@ WHERE audit_id = $1 AND stage = $2`, auditID, stage).Scan(
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			// Fallback for capture version 3 audits stored in audit_capture_blocks.
+			var startedAt int64
+			var metaBin []byte
+			v3Err := store.readerDB.QueryRowContext(ctx, `
+SELECT a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id
+WHERE a.audit_id = $1 AND a.capture_version = 3`, auditID).Scan(&startedAt, &metaBin)
+			if errors.Is(v3Err, sql.ErrNoRows) {
+				return RawBodyMetadata{}, sql.ErrNoRows
+			}
+			if v3Err != nil {
+				return RawBodyMetadata{}, fmt.Errorf("postgres: read v3 raw body metadata: %w", v3Err)
+			}
+			meta, decErr := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+			if decErr != nil {
+				return RawBodyMetadata{}, fmt.Errorf("postgres: decode v3 raw body metadata: %w", decErr)
+			}
+			for _, body := range meta.Bodies {
+				if body.Stage == stage {
+					src := body.SourceStage
+					if src == "" {
+						src = body.Stage
+					}
+					return RawBodyMetadata{
+						AuditID:        auditID,
+						Stage:          body.Stage,
+						SourceStage:    src,
+						RetentionState: body.RetentionState,
+						ObservedLength: body.ObservedLength,
+						StoredLength:   body.StoredLength,
+						SHA256:         cloneBytes(body.SHA256),
+						HashComplete:   body.HashComplete,
+						EOFSeen:        body.EOFSeen,
+						State:          body.State,
+						ErrorCode:      cloneString(body.ErrorCode),
+					}, nil
+				}
+			}
 			return RawBodyMetadata{}, sql.ErrNoRows
 		}
 		return RawBodyMetadata{}, fmt.Errorf("postgres: read raw body metadata: %w", err)
@@ -412,7 +471,38 @@ func (store *Store) StreamBodyChunks(ctx context.Context, auditID, stage string,
 
 	var sourceStage string
 	if err := transaction.QueryRowContext(ctx, `SELECT source_stage FROM body_streams WHERE audit_id = $1 AND stage = $2`, auditID, stage).Scan(&sourceStage); err != nil {
-		return fmt.Errorf("postgres: resolve raw chunk source: %w", err)
+		if errors.Is(err, sql.ErrNoRows) {
+			var startedAt int64
+			var metaBin []byte
+			v3Err := transaction.QueryRowContext(ctx, `
+SELECT a.started_at_ns, b.meta_bin
+FROM audit_records AS a
+JOIN audit_capture_blocks AS b ON b.audit_id = a.audit_id
+WHERE a.audit_id = $1 AND a.capture_version = 3`, auditID).Scan(&startedAt, &metaBin)
+			if v3Err != nil {
+				return fmt.Errorf("postgres: resolve raw chunk source: %w", err)
+			}
+			meta, decErr := captureblock.DecodeMeta(auditID, startedAt, metaBin)
+			if decErr != nil {
+				return fmt.Errorf("postgres: decode v3 chunk source: %w", decErr)
+			}
+			found := false
+			for _, body := range meta.Bodies {
+				if body.Stage == stage {
+					sourceStage = body.SourceStage
+					if sourceStage == "" {
+						sourceStage = body.Stage
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("postgres: resolve raw chunk source: %w", sql.ErrNoRows)
+			}
+		} else {
+			return fmt.Errorf("postgres: resolve raw chunk source: %w", err)
+		}
 	}
 	rows, err := transaction.QueryContext(ctx, `
 SELECT audit_id, stage, seq, "offset", plaintext_length, encoded_length,
