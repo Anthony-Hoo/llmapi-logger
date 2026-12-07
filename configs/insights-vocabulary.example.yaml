@@ -1,5 +1,4 @@
-# Optional override for the context-insights vocabulary
-# (doc/features/20-context-insights.md section 6 and 11).
+# Optional override for the context-insights vocabulary.
 # Point insights.vocabulary_file at a copy of this file. The built-in defaults
 # stay in effect for everything you do not mention.
 #

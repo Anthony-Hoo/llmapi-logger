@@ -108,7 +108,7 @@ curl -H 'Authorization: Bearer REPLACE_ME' \
 
 ### 3.2 本地暂存目录（`audit.staging`）
 
-采集会话把 Body 留在内存里：请求 Body 读完时、响应 Body 在请求结束时才写库（[模块 03](../features/03-audit-session-and-evidence-capture.md) §13）。单个阶段超过 `audit.memory.stage_bytes`（默认 8 MiB），或全进程预算 `global_bytes` 已满时，超出的部分先封成与 `body_chunks` 相同的密文块，写到 `audit.staging.dir` 下每条 audit 一个文件，提交时再读出写库，提交成功后删除文件。进程在提交前退出时，下次启动先把这些文件里的块导入数据库，再做中断恢复。
+采集会话把 Body 留在内存里：请求 Body 读完时、响应 Body 在请求结束时才写库。单个阶段超过 `audit.memory.stage_bytes`（默认 8 MiB），或全进程预算 `global_bytes` 已满时，超出的部分先封成与 `body_chunks` 相同的密文块，写到 `audit.staging.dir` 下每条 audit 一个文件，提交时再读出写库，提交成功后删除文件。进程在提交前退出时，下次启动先把这些文件里的块导入数据库，再做中断恢复。
 
 暂存目录里只有密文和块的元数据（阶段、序号、偏移、长度、时间），没有密钥；但它与数据库一样是证据的一部分，备份和权限按审计数据对待。
 
@@ -126,11 +126,11 @@ curl -H 'Authorization: Bearer REPLACE_ME' \
 
 导入时无法确认的文件不会被删：没有对应 audit、缺 Body 行、或 audit 已终结却缺文件里的块的改名为 `<audit_id>.orphan`；中间记录校验失败、文件头不是这条 audit、块与库里的接不上的改名为 `<audit_id>.corrupt`，导入其中校验通过的前半部分。这两类文件计入 `max_bytes`，确认无用后由运维手动清理。有文件读不出来（例如权限不对）时导入整体失败，审计不可用，日志 `audit staging import failed`；修好后重启。
 
-终结提交最终失败时文件也留在目录里，计入 `max_bytes`。数据库恢复可写之后，writer 的恢复在把这条 audit 以 failed 终结的同一个事务里先写入暂存的块，提交后删除文件；进程在那之前退出时，下次启动照常导入。恢复插入暂存块被拒绝时 audit 照样终结，文件保留，下次启动改名为 `.orphan`（[模块 03](../features/03-audit-session-and-evidence-capture.md) §13.5）。
+终结提交最终失败时文件也留在目录里，计入 `max_bytes`。数据库恢复可写之后，writer 的恢复在把这条 audit 以 failed 终结的同一个事务里先写入暂存的块，提交后删除文件；进程在那之前退出时，下次启动照常导入。恢复插入暂存块被拒绝时 audit 照样终结，文件保留，下次启动改名为 `.orphan`。
 
 ### 3.3 升级与回滚
 
-legacy 写入路径已删去，`audit.write_path` 不再选择任何东西（[模块 01](../features/01-configuration-and-route-boundary.md) §4 第 18 项；设计实施记录 R.8）。升级之前：
+legacy 写入路径已删去，`audit.write_path` 不再选择任何东西。升级之前：
 
 1. **必须先准备暂存卷并配置 `audit.staging.dir`**（3.2）。这一项现在两种模式下都必填，没有它配置校验失败，进程拒绝启动。Docker 部署用 `compose.yaml` 的 `audit-staging` 卷和示例配置里的 `audit:` 段。
 2. 配置里有 `write_path: legacy` 的要删掉这一行（或改成 `unified`）：它会被拒绝，错误说明 legacy 写入路径已在这个版本删去。
@@ -147,11 +147,11 @@ legacy 写入路径已删去，`audit.write_path` 不再选择任何东西（[�
 
 ### 3.4 冷归档（`archive`）
 
-冷归档默认关闭（`archive.mode: "off"`）。开启后每天一次把 retention 本来要删除的 audit 和 gap 导出到 `archive.dir`，格式与运行见[模块 26](../features/26-cold-archive.md)。`archive_then_delete` 在导出之后做校验后移除（模块 26 §18.7），移除只作用于格式版本不低于 1 的包；格式已定为版本 1 并冻结，新写的包都是版本 1。`export_only` 不删除任何东西，开启以后热库会一直增长。
+冷归档默认关闭（`archive.mode: "off"`）。开启后每天一次把 retention 本来要删除的 audit 和 gap 导出到 `archive.dir`。`archive_then_delete` 在导出之后做校验后移除，移除只作用于格式版本不低于 1 的包；格式已定为版本 1 并冻结，新写的包都是版本 1。`export_only` 不删除任何东西，开启以后热库会一直增长。
 
-**热库持续增长是什么意思。** 开启归档时 retention 的直接删除不再组装（决策 5.7 的护栏）。`export_only` 不删除任何东西，数据库会按流量一直变大，`retention_days` 只决定什么时候导出；要开启它，先确认数据库盘的余量。控制热库大小用 `archive_then_delete`。
+**热库持续增长是什么意思。** 开启归档时 retention 的直接删除不再组装。`export_only` 不删除任何东西，数据库会按流量一直变大，`retention_days` 只决定什么时候导出；要开启它，先确认数据库盘的余量。控制热库大小用 `archive_then_delete`。
 
-**以前在试行格式（版本 0）下开过归档的部署。** 升级到格式版本 1 之后，版本 0 的包读取工具不读（`unsupported_format_version`），也永远不作为删除依据。第一次运行把其中仍在热库的 audit 以更高的修订号重新导出成版本 1 的包，之后 `archive_then_delete` 凭这些版本 1 的成员移除；版本 0 导出过的 gap 不会再导出，留在热库。版本 0 的包留在 `archive.dir` 时，`audit-archive cat`、`export`、`fpr --dir` 以 `incomplete` 退出，每次运行的对账 Warn 一次 `archive_manifest_unusable`；确认升级后的运行完成、`audit-archive verify --dir <archive.dir> --key <key>` 只剩 `unsupported_format_version` 的失败以后，可以把这些包（清单和数据文件一起）挪出 `archive.dir` 另存（模块 26 §23）。
+**以前在试行格式（版本 0）下开过归档的部署。** 升级到格式版本 1 之后，版本 0 的包读取工具不读（`unsupported_format_version`），也永远不作为删除依据。第一次运行把其中仍在热库的 audit 以更高的修订号重新导出成版本 1 的包，之后 `archive_then_delete` 凭这些版本 1 的成员移除；版本 0 导出过的 gap 不会再导出，留在热库。版本 0 的包留在 `archive.dir` 时，`audit-archive cat`、`export`、`fpr --dir` 以 `incomplete` 退出，每次运行的对账 Warn 一次 `archive_manifest_unusable`；确认升级后的运行完成、`audit-archive verify --dir <archive.dir> --key <key>` 只剩 `unsupported_format_version` 的失败以后，可以把这些包（清单和数据文件一起）挪出 `archive.dir` 另存。
 
 **`archive_then_delete` 删除什么。** 每天的运行导出之后，已定稿的包里的成员从热库删除：audit 的全部行，以及不再被热库里任何轮次引用的内容对象和二进制对象，然后是已导出的 gap。删除之前每条成员重算变更戳，导出之后变过的（迟到的计费回填、项目标识、父轮次被删后的检查点，或任何一行的改动）不删，标成 `stale`，下一次运行以更高的修订号重新导出后再删。每个包在它的成员第一次被删之前核对一次（文件都在、签名对、哈希与清单和定稿时的记录相同），核对不过的包的成员留在热库，日志 `archive_bundle_check_failed`，修好之后的运行再删。启动日志 `archive_removal_active`（带 `format_version`）；每次运行的移除结果在 `archive removal completed` 里。
 
@@ -179,11 +179,11 @@ archive:
   run_at: "03:00"             # 本地时间；timezone 为空时取 org_reports.timezone
 ~~~
 
-其余键的默认值和范围见[模块 01](../features/01-configuration-and-route-boundary.md) §4 第 19 项。启动日志会有一条 `archive export only: hot store keeps growing`；第一次运行在启动后立即补跑一次，之后每天 `run_at` 一次，失败后 10 分钟重试，至多到 `run_deadline_minutes`。每次运行的结果在日志 `archive run completed`（或 `archive run failed`）里：导出、推迟、复核不过和登记为 `stale` 的条数，分段数和落盘字节。推迟数一直不降，说明有记录的解析或调用者查找卡住了。
+其余键的默认值就是 `configs/audit-proxy.example.yaml` 里注释掉的 `archive:` 段所列的值；超出允许范围的值在配置校验时被拒绝，错误信息里写着该键的范围。启动日志会有一条 `archive export only: hot store keeps growing`；第一次运行在启动后立即补跑一次，之后每天 `run_at` 一次，失败后 10 分钟重试，至多到 `run_deadline_minutes`。每次运行的结果在日志 `archive run completed`（或 `archive run failed`）里：导出、推迟、复核不过和登记为 `stale` 的条数，分段数和落盘字节。推迟数一直不降，说明有记录的解析或调用者查找卡住了。
 
 **暂停归档。** 想停下来而不让 retention 恢复直接删除，把 `retention_days` 设为 0。把 `archive.mode` 改回 `off` 而 `retention_days > 0` 会立刻恢复没有归档的直接删除，启动日志醒目提示一条 `archive_direct_delete_resumed`。
 
-**用 `audit-archive` 核对。** 镜像里带着 `/audit-archive`，它只读归档目录，不连数据库（模块 26 §24）。只读挂上归档卷和密钥文件运行：
+**用 `audit-archive` 核对。** 镜像里带着 `/audit-archive`，它只读归档目录，不连数据库。只读挂上归档卷和密钥文件运行：
 
 ~~~bash
 # 不带密钥：只核对清单与文件大小、SHA-256（能发现损坏，发现不了伪造）
@@ -284,7 +284,7 @@ docker compose exec nginx nginx -t
 
 PostgreSQL 数据库与 `audit.key` 必须作为一个备份集保存，使用一致快照备份与已验证的恢复流程。具体流程见 [备份与恢复](backup-and-restore.md)。开启冷归档时，`audit.key` 的备份还必须与归档盘分开存放（3.4）。
 
-普通 OpenAI 与 Anthropic 2xx/3xx 在 provider reconstruction 校验通过后进入 `metadata`：raw chunks 已释放，但长度、SHA-256、Content-Type、时间、对象图、重建 hash、SSE timeline 和完整性事件仍在。拦截、解析/normalization/重建失败和没有 turn 的异常保持两侧 `full`；两个请求阶段不完整或不一致时请求侧也保持 `full`。有 verified turn 的上游异常按侧保留（模块 18 §6）：响应侧 `full`；5xx、401、403、408、409、429、499、客户端取消，以及带 `upstream_error_class` 的 400/422，在两个请求阶段一致时请求侧释放为 `metadata`；`upstream_error_class` 为空的 400/422 和其他未列出的状态请求侧仍 `full`。验收脚本应分别验证 reconstructed API 与 full raw，不能把正常记录 raw、或异常记录的请求 raw 返回 410 误判为丢失。回滚到旧二进制能照常读取这些行，但按新规则写入的记录没有请求 raw 可以返回。
+普通 OpenAI 与 Anthropic 2xx/3xx 在 provider reconstruction 校验通过后进入 `metadata`：raw chunks 已释放，但长度、SHA-256、Content-Type、时间、对象图、重建 hash、SSE timeline 和完整性事件仍在。拦截、解析/normalization/重建失败和没有 turn 的异常保持两侧 `full`；两个请求阶段不完整或不一致时请求侧也保持 `full`。有 verified turn 的上游异常按侧保留：响应侧 `full`；5xx、401、403、408、409、429、499、客户端取消，以及带 `upstream_error_class` 的 400/422，在两个请求阶段一致时请求侧释放为 `metadata`；`upstream_error_class` 为空的 400/422 和其他未列出的状态请求侧仍 `full`。验收脚本应分别验证 reconstructed API 与 full raw，不能把正常记录 raw、或异常记录的请求 raw 返回 410 误判为丢失。回滚到旧二进制能照常读取这些行，但按新规则写入的记录没有请求 raw 可以返回。
 
 Anthropic Messages 自解析器版本 3 起写 turn 并释放 raw。写出这类记录后不能回退到更早的版本：旧版本不认识 `anthropic.*` 重建布局，这些记录的详情会报完整性错误，而 raw 已经释放。升级只能前滚。
 
@@ -296,7 +296,7 @@ insights 默认启用，无需额外部署步骤。开关、NewAPI 实际计费�
 
 ## 9. Agent 接入（命令行与 Skill）
 
-Agent 接入让用户本机的编码 Agent（Claude Code、Codex 一类）经命令行 `llmaudit` 代表用户查询审计记录、用量、周报与会话分析，管理员另可修改配置。它**默认关闭**，设计见[模块 25](../features/25-agent-access.md)，接口见[接口合同](../features/25-agent-access-contract.md)。
+Agent 接入让用户本机的编码 Agent（Claude Code、Codex 一类）经命令行 `llmaudit` 代表用户查询审计记录、用量、周报与会话分析，管理员另可修改配置。它**默认关闭**。
 
 ### 9.1 开启
 
@@ -312,7 +312,7 @@ agent_access:
 - 安装卡片：选择 Agent 种类与平台（可选填写 Skill 目录），生成一段安装提示词，交给本机的 Agent 逐步执行。提示词里带一条 30 分钟内有效、最多下载 30 次的签名链接，Agent 会核对 SHA-256 后才解压，只安装到以 `llmapi-audit` 结尾的目录，并在最后用浏览器授权登录、用 `llmaudit whoami` 验证。链接过期后回到这一页重新生成即可。
 - 已授权设备：设备名、档位、签发与到期时间、最近使用时间，可逐个撤销。管理员另有“Agent 最近的改动”。
 
-`public_url` 应是用户的 Agent 实际能访问到的管理面地址。为空时取浏览器这次访问的协议与 Host（不读 `X-Forwarded-*`），所以 TLS 终止在反向代理、或管理面挂在子路径下时必须设置它；它只能由 ASCII 字母、数字与 `-._~:/%[]` 组成，否则启动报错。管理面只在本机 loopback 上时，只有同一台机器上的 Agent 能用；要给其他机器用，必须有意暴露管理端口，后果见[模块 15](../features/15-nginx-and-deployment-integration.md) §1（本程序不提供 TLS；经同一反向代理的客户端共用一个限流计数桶）。
+`public_url` 应是用户的 Agent 实际能访问到的管理面地址。为空时取浏览器这次访问的协议与 Host（不读 `X-Forwarded-*`），所以 TLS 终止在反向代理、或管理面挂在子路径下时必须设置它；它只能由 ASCII 字母、数字与 `-._~:/%[]` 组成，否则启动报错。管理面只在本机 loopback 上时，只有同一台机器上的 Agent 能用；要给其他机器用，必须有意暴露管理端口，后果有两条：本程序不提供 TLS，直接暴露就是明文 HTTP，需要时在前面自行加 TLS 反向代理；限流按来源地址计数，经同一反向代理的客户端共用一个限流计数桶。
 
 轮换 `admin_token` 会让全部 Agent 令牌和全部未过期的下载链接失效。
 
@@ -320,14 +320,14 @@ agent_access:
 
 配置加载是严格模式，迁移 004 会让旧版本打不开审计存储，所以顺序是固定的：
 
-- **升级**：先部署包含模块 25 的版本，此时配置里没有 `agent_access`，功能关闭，迁移 004 在启动时自动应用；确认运行正常后，再把 `agent_access` 段写进配置并重启。
-- **回滚到不含模块 25 的版本**：
+- **升级**：先部署包含 Agent 接入的版本，此时配置里没有 `agent_access`，功能关闭，迁移 004 在启动时自动应用；确认运行正常后，再把 `agent_access` 段写进配置并重启。
+- **回滚到不含 Agent 接入的版本**：
   1. 从配置里删掉整个 `agent_access` 段（包括 `enabled: false` 的写法），否则旧版本因未知键启动失败。
   2. 停止新版本后，在库里删除 `agent_tokens`、`agent_audit_log` 两张表，并删除 `schema_migrations` 里版本为 4 的行，否则旧版本因 schema 版本过新打不开审计存储（进程照常起来，`available` 模式不留 audit 照常转发，`strict` 模式回 `503`）。库的版本高于 4 时，先按 [PostgreSQL 运行与离线迁移](postgresql-migration.md)里的回滚各节，从新到旧撤销之后的迁移（现在是 008、007、006、005），再做这一步。操作前先做数据库与 `audit.key` 的联合备份（[备份与恢复](backup-and-restore.md)）。
   3. 再启动旧版本。已签发的 Agent 令牌随表一起消失；重新升级后用户需要重新授权。
 
 ~~~sql
--- 仅在回滚到不含模块 25 的版本时执行，并且先停止新版本、做好备份
+-- 仅在回滚到不含 Agent 接入的版本时执行，并且先停止新版本、做好备份
 BEGIN;
 DROP TABLE IF EXISTS agent_audit_log;
 DROP TABLE IF EXISTS agent_tokens;

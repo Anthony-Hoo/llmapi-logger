@@ -147,7 +147,7 @@ SELECT analysis_version, count(*) FROM audit_analysis GROUP BY 1 ORDER BY 1;
 
 ### 回滚到 schema 版本 7
 
-迁移 008 建冷归档的目录表，schema 版本升到 8：`archive_runs`、`archive_deferred`、`archive_segments`、`archive_members`、`archive_gap_members`（[模块 04 §3.10](../features/04-sqlite-storage-and-migrations.md#310-冷归档目录表postgresql-migration-008)）。它只建新表，不改已有的表、不读任何行，在代理启动时自动应用。旧版本打开版本 8 的库时因 schema 版本过新而无法使用审计存储，表现与下面几节相同。
+迁移 008 建冷归档的目录表，schema 版本升到 8：`archive_runs`、`archive_deferred`、`archive_segments`、`archive_members`、`archive_gap_members`。它只建新表，不改已有的表、不读任何行，在代理启动时自动应用。旧版本打开版本 8 的库时因 schema 版本过新而无法使用审计存储，表现与下面几节相同。
 
 回滚到不含迁移 008 的版本：
 
@@ -180,9 +180,9 @@ COMMIT;
 
 库已经是版本 8 时，先按[回滚到 schema 版本 7](#回滚到-schema-版本-7)撤销迁移 008，再做本节。
 
-迁移 007 为采集版本 2 加库表，schema 版本升到 7：`audit_records` 加 `capture_version`（默认 1）和 `user_agent_enc`，`http_stages` 加 `content_type`、`content_encoding`，新表 `http_header_blocks`，`runtime_settings` 的分区约束加上 `audit_capture`（[模块 04 §3.9](../features/04-sqlite-storage-and-migrations.md#39-采集版本-2header-块postgresql-migration-007)）。它在代理启动时自动应用，不回填、不重写任何已有的行：新列的 CHECK 以 `NOT VALID` 添加，不扫描旧行。迁移对 `audit_records`、`http_stages` 和 `runtime_settings` 短暂持有 `ACCESS EXCLUSIVE`，受连接的 5 秒 `lock_timeout` 约束；本机 30 万条 audit 上约 10 毫秒，与表大小无关。启动时恰好有会话在读这几张表（例如 `pg_dump`）而超过 5 秒时，迁移整体回滚，代理以审计存储不可用的状态运行，等那个会话结束后重启即可。
+迁移 007 为采集版本 2 加库表，schema 版本升到 7：`audit_records` 加 `capture_version`（默认 1）和 `user_agent_enc`，`http_stages` 加 `content_type`、`content_encoding`，新表 `http_header_blocks`，`runtime_settings` 的分区约束加上 `audit_capture`。它在代理启动时自动应用，不回填、不重写任何已有的行：新列的 CHECK 以 `NOT VALID` 添加，不扫描旧行。迁移对 `audit_records`、`http_stages` 和 `runtime_settings` 短暂持有 `ACCESS EXCLUSIVE`，受连接的 5 秒 `lock_timeout` 约束；本机 30 万条 audit 上约 10 毫秒，与表大小无关。启动时恰好有会话在读这几张表（例如 `pg_dump`）而超过 5 秒时，迁移整体回滚，代理以审计存储不可用的状态运行，等那个会话结束后重启即可。
 
-迁移本身不改写已有的行。第 3 阶段的版本里 `audit.write_path` 默认 `legacy`，新写入仍是版本 1，切到 `unified` 之后才写版本 2；legacy 写入路径删去之后（设计实施记录 R.8），PostgreSQL 上的新 audit 一律按版本 2 写：Header 存成每条 audit 一个密封块，User-Agent 和 parser 用的内容头存在新列里，`capture_finalized` 事件的摘要按版本 2 计算。
+迁移本身不改写已有的行。第 3 阶段的版本里 `audit.write_path` 默认 `legacy`，新写入仍是版本 1，切到 `unified` 之后才写版本 2；legacy 写入路径删去之后，PostgreSQL 上的新 audit 一律按版本 2 写：Header 存成每条 audit 一个密封块，User-Agent 和 parser 用的内容头存在新列里，`capture_finalized` 事件的摘要按版本 2 计算。
 
 **一旦有了版本 2 的行，就没有只用 SQL 就能让旧版本保持健康的回滚办法：**
 
@@ -226,7 +226,7 @@ COMMIT;
 
 库已经是版本 8 或 7 时，先按[回滚到 schema 版本 7](#回滚到-schema-版本-7)和[回滚到 schema 版本 6](#回滚到-schema-版本-6)从新到旧撤销迁移 008 和 007，再做本节。
 
-迁移 006 给 `turns` 加索引 `turns_created_idx`（`turns(created_at_ns, turn_id)`），schema 版本升到 6。没有会话 key 的轮次找父轮次候选时用它，原来要顺序扫描全部轮次（[设计附录 C.6](../design/issue-59-unified-write-cold-archive.md#c6-图查询在规模上的表现以及现有删除路径)）。它在代理启动时自动应用，不改任何数据，也不需要配置改动。
+迁移 006 给 `turns` 加索引 `turns_created_idx`（`turns(created_at_ns, turn_id)`），schema 版本升到 6。没有会话 key 的轮次找父轮次候选时用它，原来要顺序扫描全部轮次。它在代理启动时自动应用，不改任何数据，也不需要配置改动。
 
 建索引的代价：迁移在启动时、拿到 writer 锁之后，在迁移事务里执行 `CREATE INDEX`。建的过程中 `turns` 的写入被挡住（读不受影响），代理这时还没开始写审计，所以挡住的只是启动。这条语句跑在 writer 连接上，受连接的 30 秒 `statement_timeout` 和 5 秒 `lock_timeout` 约束；这两个值由代码作为连接参数设定，覆盖连接串和数据库角色上的同名设置；启动流程本身不另设期限。只读 `turns` 的会话（包括 `pg_dump`）不会挡住它；正在处理 `turns` 的手工 `VACUUM`、`ANALYZE`、防回卷的自动 vacuum，以及 `VACUUM FULL`、手工 `ALTER TABLE` 这类会话会让它等锁，超过 5 秒就失败（普通的自动 vacuum 会被它取消，不算在内）。本机测量：31.7 万个轮次（堆 118 MB），建索引约 0.11 秒，索引 12 MB；量过的部署约 31.7 万个轮次，离 30 秒很远。超时或等锁超时时迁移整体回滚，代理以审计存储不可用的状态运行（日志 `audit storage unavailable`，`available` 模式不留 audit 照常转发，`strict` 模式回 `503`），每次重启都会重试同一迁移。
 
@@ -280,11 +280,11 @@ DELETE FROM schema_migrations WHERE version = 5;
 COMMIT;
 ~~~
 
-重建索引要读一遍 `content_objects` 并在建好之前挡住对它的写入，表大时需要一段时间；旧版本不会用到这个索引，只是建表脚本里有它，所以重建它只是为了让库与旧版本的 schema 完全一致。同时回滚到不含模块 25 的版本时，再按[部署说明](README.md)第 9.2 节处理版本 4。
+重建索引要读一遍 `content_objects` 并在建好之前挡住对它的写入，表大时需要一段时间；旧版本不会用到这个索引，只是建表脚本里有它，所以重建它只是为了让库与旧版本的 schema 完全一致。同时回滚到不含 Agent 接入的版本时，再按[部署说明](README.md)第 9.2 节处理版本 4。
 
 ### 回滚与压缩后的解析结果
 
-与迁移 005 同一批改动起，新写入的 `parsed_results.parsed_json_enc` 在明文达到 4 KiB 且压缩有收益时，先 gzip 再加密（[模块 09](../features/09-security-encryption-and-redaction.md)）。这不是库表改动，没有迁移版本，也**不能用 SQL 撤销**：这一列被完整性事件按密文签名，不能原地改写。
+与迁移 005 同一批改动起，新写入的 `parsed_results.parsed_json_enc` 在明文达到 4 KiB 且压缩有收益时，先 gzip 再加密。这不是库表改动，没有迁移版本，也**不能用 SQL 撤销**：这一列被完整性事件按密文签名，不能原地改写。
 
 回滚到更早的版本后，旧版本读不了这些压缩行：打开对应记录的详情或会话时报完整性错误。受影响的主要是这段时间里解析不完整、存了兜底会话的记录；它们的 raw 仍按异常记录保留，可以下载。小于 4 KiB 的解析摘要和这次改动之前写入的行不受影响。回滚前先确认能否接受这一点。
 
