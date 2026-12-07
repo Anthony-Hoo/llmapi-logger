@@ -25,9 +25,13 @@ import (
 var docMarkdownPath = regexp.MustCompile(`(?:^|[\s"'(=:,])(?:\.\.?/)*doc/[A-Za-z0-9_./-]*\.md\b`)
 
 // allowlist holds "relative/path_test.go: literal" entries that may keep
-// pointing at a design document. It starts empty; prefer moving the asserted
-// text into testdata over adding an entry.
-var allowlist = map[string]bool{}
+// pointing at a design document. Prefer moving the asserted text into testdata
+// over adding an entry.
+var allowlist = map[string]bool{
+	// A scan exemption keyed by file path: the scan skips the entry when the
+	// file does not exist, so nothing depends on the document's text.
+	"internal/publiccheck/publiccheck_test.go: doc/features/25-agent-access-contract.md": true,
+}
 
 // skippedDirs are not part of the Go build or hold no hand-written tests.
 var skippedDirs = map[string]bool{".git": true, ".tools": true, ".claude": true, "node_modules": true, "dist": true, "bin": true, "testdata": true}
@@ -59,6 +63,9 @@ func TestTestsDoNotDependOnDesignDocuments(t *testing.T) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if rel == "internal/doccheck/doccheck_test.go" {
+			return nil // its allowlist names documents by design
+		}
 		for _, hit := range docReferences(file) {
 			if allowlist[rel+": "+hit.literal] {
 				continue
