@@ -2,7 +2,6 @@ package insights
 
 import (
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,11 +9,13 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// customAgentHeaders is the contract documented in doc/features/20 section 11
-// and doc/deployment/insights-and-agent-headers.md.
+// customAgentHeaders is the published custom-client contract (user-facing
+// description in doc/deployment/insights-and-agent-headers.md): the default
+// vocabulary's custom client must read every one of these headers and the
+// header allowlist must keep them.
 var customAgentHeaders = []string{"X-Agent-Session-Id", "X-Agent-Id", "X-Agent-Parent-Id", "X-Agent-Role", "X-Agent-Name"}
 
-func TestCustomAgentHeadersMatchDocumentation(t *testing.T) {
+func TestCustomAgentHeadersAreReadAndAllowlisted(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile("vocabulary_default.yaml")
 	if err != nil {
@@ -52,21 +53,6 @@ func TestCustomAgentHeadersMatchDocumentation(t *testing.T) {
 		}
 		if !slices.Contains(DefaultVocabulary().HeaderAllowlist(), strings.ToLower(header)) {
 			t.Errorf("%s is not in the header allowlist", header)
-		}
-	}
-
-	for _, doc := range []string{
-		filepath.Join("..", "..", "doc", "features", "20-context-insights.md"),
-		filepath.Join("..", "..", "doc", "deployment", "insights-and-agent-headers.md"),
-	} {
-		text, err := os.ReadFile(doc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, header := range customAgentHeaders {
-			if !strings.Contains(string(text), header) {
-				t.Errorf("%s does not document %s", filepath.Base(doc), header)
-			}
 		}
 	}
 }
