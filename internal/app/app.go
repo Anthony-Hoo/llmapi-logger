@@ -296,9 +296,14 @@ func installInsights(worker *parser.Worker, store runtimeStore, batcher *derived
 		return err
 	}
 	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
-	runner.SetLinkCache(linkCache)
+	var effectiveCache insights.LinkCache = linkCache
+	if batcher != nil {
+		batcher.SetOnAnalysisPersistFailed(linkCache.InvalidateAll)
+		effectiveCache = batcher.wrapLinkCache(linkCache)
+	}
+	runner.SetLinkCache(effectiveCache)
 	if prunable, ok := store.(interface{ SetOnAnalysisPruned(func()) }); ok {
-		prunable.SetOnAnalysisPruned(linkCache.InvalidateAll)
+		prunable.SetOnAnalysisPruned(effectiveCache.InvalidateAll)
 	}
 	worker.SetHeaderAllowlist(vocabulary.HeaderAllowlist())
 	worker.SetAnalyzer(runner)

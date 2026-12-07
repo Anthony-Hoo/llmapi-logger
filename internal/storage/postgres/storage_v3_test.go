@@ -1282,4 +1282,147 @@ func TestV3CacheEvictionFallsBackToPostgresAndPruneCallback(t *testing.T) {
 	}
 }
 
+// TestV3OutOfOrderParentCandidatesRefillAfterCutoff verifies that when
+// concurrent/out-of-order turns arrive with CreatedAtNS strictly inside a full
+// parentCandidateLimit (32) ProtocolCandidates or ConvKeyCandidates ring, both
+// caches recognize that filtering out entries >= CreatedAtNS leaves fewer than
+// parentCandidateLimit candidates from an incomplete ring and fall back to
+// PostgreSQL to refill older persisted predecessors.
+func TestV3OutOfOrderParentCandidatesRefillAfterCutoff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	key := bytes.Repeat([]byte{0x5e}, security.KeySize)
+	if err := store.EnableIntegrity(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := security.NewAESGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const totalSeed = parentCandidateLimit + 3 // 35 turns: oldest 3 fall outside the 32-entry ring
+
+	// 1. ProtocolCandidates path (no ConversationKeyHash, no PreviousResponseID).
+	protoRoot1 := map[string]any{"role": "user", "content": "proto unique root one alpha-991"}
+	protoRoot2 := map[string]any{"role": "user", "content": "proto unique root two beta-992"}
+	for i := 1; i <= totalSeed; i++ {
+		id := fmt.Sprintf("proto-seed-%02d", i)
+		ts := int64(i * 1000)
+		msg := map[string]any{"role": "user", "content": fmt.Sprintf("proto filler prompt %02d", i)}
+		reply := fmt.Sprintf("proto filler reply %02d", i)
+		if i == 1 {
+			msg = protoRoot1
+			reply = "proto root one reply"
+		} else if i == 2 {
+			msg = protoRoot2
+			reply = "proto root two reply"
+		}
+		turn := prepareV3Turn(t, store, cipher, id, "", "", ts, []map[string]any{msg}, reply)
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, ts-100, ts, &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+	}
+
+	// Out-of-order turn with CreatedAtNS = 15000 (strictly between ring min 4000 and max 35000)
+	// continuing from proto-seed-01 (ts=1000, outside the 32-entry ring).
+	protoOOO := prepareV3Turn(t, store, cipher, "proto-ooo-1", "", "", 15000,
+		[]map[string]any{protoRoot1, {"role": "assistant", "content": "proto root one reply"}, {"role": "user", "content": "proto follow up 1"}}, "proto ooo reply 1")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "proto-ooo-1", 14900, 15000, &protoOOO, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit proto-ooo-1: %v", err)
+	}
+	dProto1, err := store.QueryAuditDetail(ctx, "proto-ooo-1", nil)
+	if err != nil || dProto1.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail proto-ooo-1: %v", err)
+	}
+	if dProto1.TurnGraph.ParentTurnID == nil || *dProto1.TurnGraph.ParentTurnID != "proto-seed-01" {
+		t.Fatalf("proto-ooo-1 parent = %v, want proto-seed-01", dProto1.TurnGraph.ParentTurnID)
+	}
+
+	// Simulate restart + warm from DB, then test out-of-order cutoff against warmed ring.
+	store.caches.turns.Invalidate()
+	protoWarm := prepareV3Turn(t, store, cipher, "proto-seed-36", "", "", 36000,
+		[]map[string]any{{"role": "user", "content": "proto warm trigger 36"}}, "proto warm reply 36")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "proto-seed-36", 35900, 36000, &protoWarm, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit proto-seed-36: %v", err)
+	}
+	protoOOO2 := prepareV3Turn(t, store, cipher, "proto-ooo-2", "", "", 16000,
+		[]map[string]any{protoRoot2, {"role": "assistant", "content": "proto root two reply"}, {"role": "user", "content": "proto follow up 2"}}, "proto ooo reply 2")
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "proto-ooo-2", 15900, 16000, &protoOOO2, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit proto-ooo-2: %v", err)
+	}
+	dProto2, err := store.QueryAuditDetail(ctx, "proto-ooo-2", nil)
+	if err != nil || dProto2.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail proto-ooo-2: %v", err)
+	}
+	if dProto2.TurnGraph.ParentTurnID == nil || *dProto2.TurnGraph.ParentTurnID != "proto-seed-02" {
+		t.Fatalf("proto-ooo-2 parent = %v, want proto-seed-02", dProto2.TurnGraph.ParentTurnID)
+	}
+
+	// 2. ConvKeyCandidates path (shared ConversationKeyHash, ServerManagedContext = false).
+	ckHash := sha256.Sum256([]byte("conv-key-ooo-refill-test"))
+	ckRoot1 := map[string]any{"role": "user", "content": "ck unique root one delta-771"}
+	ckRoot2 := map[string]any{"role": "user", "content": "ck unique root two epsilon-772"}
+	for i := 1; i <= totalSeed; i++ {
+		id := fmt.Sprintf("ck-seed-%02d", i)
+		ts := int64(100000 + i*1000)
+		msg := map[string]any{"role": "user", "content": fmt.Sprintf("ck filler prompt %02d", i)}
+		reply := fmt.Sprintf("ck filler reply %02d", i)
+		if i == 1 {
+			msg = ckRoot1
+			reply = "ck root one reply"
+		} else if i == 2 {
+			msg = ckRoot2
+			reply = "ck root two reply"
+		}
+		turn := prepareV3Turn(t, store, cipher, id, "", "", ts, []map[string]any{msg}, reply)
+		turn.ConversationKeyHash = bytes.Clone(ckHash[:])
+		if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, id, ts-100, ts, &turn, false, false, []byte(`{}`))); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
+		}
+	}
+
+	// Out-of-order turn with CreatedAtNS = 115000 (strictly between ring min 104000 and max 135000)
+	// continuing from ck-seed-01 (ts=101000, outside the 32-entry ring).
+	ckOOO1 := prepareV3Turn(t, store, cipher, "ck-ooo-1", "", "", 115000,
+		[]map[string]any{ckRoot1, {"role": "assistant", "content": "ck root one reply"}, {"role": "user", "content": "ck follow up 1"}}, "ck ooo reply 1")
+	ckOOO1.ConversationKeyHash = bytes.Clone(ckHash[:])
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "ck-ooo-1", 114900, 115000, &ckOOO1, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit ck-ooo-1: %v", err)
+	}
+	dCK1, err := store.QueryAuditDetail(ctx, "ck-ooo-1", nil)
+	if err != nil || dCK1.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail ck-ooo-1: %v", err)
+	}
+	if dCK1.TurnGraph.ParentTurnID == nil || *dCK1.TurnGraph.ParentTurnID != "ck-seed-01" || dCK1.TurnGraph.LinkReason != "conversation_key" {
+		t.Fatalf("ck-ooo-1 parent=%v reason=%s, want ck-seed-01 / conversation_key", dCK1.TurnGraph.ParentTurnID, dCK1.TurnGraph.LinkReason)
+	}
+
+	// Simulate restart + warm ConvKeyCandidates from DB, then test out-of-order cutoff.
+	store.caches.turns.Invalidate()
+	ckWarm := prepareV3Turn(t, store, cipher, "ck-seed-36", "", "", 136000,
+		[]map[string]any{{"role": "user", "content": "ck warm trigger 36"}}, "ck warm reply 36")
+	ckWarm.ConversationKeyHash = bytes.Clone(ckHash[:])
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "ck-seed-36", 135900, 136000, &ckWarm, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit ck-seed-36: %v", err)
+	}
+	ckOOO2 := prepareV3Turn(t, store, cipher, "ck-ooo-2", "", "", 116000,
+		[]map[string]any{ckRoot2, {"role": "assistant", "content": "ck root two reply"}, {"role": "user", "content": "ck follow up 2"}}, "ck ooo reply 2")
+	ckOOO2.ConversationKeyHash = bytes.Clone(ckHash[:])
+	if _, err := store.CommitAndFinalizeAudit(ctx, makeV3TestAudit(t, cipher, "ck-ooo-2", 115900, 116000, &ckOOO2, false, false, []byte(`{}`))); err != nil {
+		t.Fatalf("commit ck-ooo-2: %v", err)
+	}
+	dCK2, err := store.QueryAuditDetail(ctx, "ck-ooo-2", nil)
+	if err != nil || dCK2.TurnGraph == nil {
+		t.Fatalf("QueryAuditDetail ck-ooo-2: %v", err)
+	}
+	if dCK2.TurnGraph.ParentTurnID == nil || *dCK2.TurnGraph.ParentTurnID != "ck-seed-02" || dCK2.TurnGraph.LinkReason != "conversation_key" {
+		t.Fatalf("ck-ooo-2 parent=%v reason=%s, want ck-seed-02 / conversation_key", dCK2.TurnGraph.ParentTurnID, dCK2.TurnGraph.LinkReason)
+	}
+
+	if err := store.VerifyIntegrityPayloads(ctx); err != nil {
+		t.Fatalf("VerifyIntegrityPayloads after out-of-order refill: %v", err)
+	}
+}
+
 var _ = archive.Digest

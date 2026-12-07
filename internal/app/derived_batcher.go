@@ -47,6 +47,11 @@ type derivedBatcher struct {
 	mu      sync.RWMutex
 	closed  bool
 	wg      sync.WaitGroup
+
+	cacheMu                 sync.RWMutex
+	analysisFailEpoch       uint64
+	lastAnalysisSaveEpoch   atomic.Uint64
+	onAnalysisPersistFailed func()
 }
 
 func newDerivedBatcher(store runtimeStore, logger *slog.Logger) *derivedBatcher {
@@ -116,10 +121,109 @@ func (b *derivedBatcher) Close() {
 	b.wg.Wait()
 }
 
+// SetOnAnalysisPersistFailed registers an optional callback (typically
+// MemoryLinkCache.InvalidateAll) invoked whenever an asynchronous analysis
+// batch and its per-row fallback fail to persist any row. The callback runs
+// while the batcher's cache-epoch lock is held and must not re-enter the
+// batcher.
+func (b *derivedBatcher) SetOnAnalysisPersistFailed(fn func()) {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.onAnalysisPersistFailed = fn
+	b.cacheMu.Unlock()
+}
+
+func (b *derivedBatcher) notifyAnalysisPersistFailed() {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.analysisFailEpoch++
+	fn := b.onAnalysisPersistFailed
+	if fn != nil {
+		fn()
+	}
+	b.cacheMu.Unlock()
+}
+
+// wrapLinkCache returns a LinkCache view synchronized with asynchronous
+// analysis persistence failures: if a queued flush fails between SaveAnalysis
+// returning nil and Runner recording the row into cache, the stale record calls
+// are skipped so the cache cannot be re-poisoned after invalidation.
+func (b *derivedBatcher) wrapLinkCache(base insights.LinkCache) insights.LinkCache {
+	if b == nil || base == nil {
+		return base
+	}
+	return &batchAwareLinkCache{batcher: b, base: base}
+}
+
+type batchAwareLinkCache struct {
+	batcher *derivedBatcher
+	base    insights.LinkCache
+}
+
+func (c *batchAwareLinkCache) GetSessionSteps(apiKeyFPR []byte, sessionID string) ([]insights.CachedStep, bool, bool) {
+	return c.base.GetSessionSteps(apiKeyFPR, sessionID)
+}
+
+func (c *batchAwareLinkCache) WarmSessionSteps(apiKeyFPR []byte, sessionID string, steps []insights.CachedStep, hasOlderInDB bool) {
+	c.batcher.cacheMu.RLock()
+	if c.batcher.analysisFailEpoch == c.batcher.lastAnalysisSaveEpoch.Load() {
+		c.base.WarmSessionSteps(apiKeyFPR, sessionID, steps, hasOlderInDB)
+	}
+	c.batcher.cacheMu.RUnlock()
+}
+
+func (c *batchAwareLinkCache) RecordSessionStep(apiKeyFPR []byte, sessionID string, step insights.CachedStep) {
+	c.batcher.cacheMu.RLock()
+	if c.batcher.analysisFailEpoch == c.batcher.lastAnalysisSaveEpoch.Load() {
+		c.base.RecordSessionStep(apiKeyFPR, sessionID, step)
+	}
+	c.batcher.cacheMu.RUnlock()
+}
+
+func (c *batchAwareLinkCache) GetAgentRootFPR(apiKeyFPR, nodeFPR []byte) ([]byte, bool) {
+	return c.base.GetAgentRootFPR(apiKeyFPR, nodeFPR)
+}
+
+func (c *batchAwareLinkCache) RecordAgentRootFPR(apiKeyFPR, nodeFPR, rootFPR []byte) {
+	c.batcher.cacheMu.RLock()
+	if c.batcher.analysisFailEpoch == c.batcher.lastAnalysisSaveEpoch.Load() {
+		c.base.RecordAgentRootFPR(apiKeyFPR, nodeFPR, rootFPR)
+	}
+	c.batcher.cacheMu.RUnlock()
+}
+
+func (c *batchAwareLinkCache) HasDetailObject(hash []byte) bool {
+	return c.base.HasDetailObject(hash)
+}
+
+func (c *batchAwareLinkCache) RecordDetailObjects(hashes [][]byte) {
+	c.batcher.cacheMu.RLock()
+	if c.batcher.analysisFailEpoch == c.batcher.lastAnalysisSaveEpoch.Load() {
+		c.base.RecordDetailObjects(hashes)
+	}
+	c.batcher.cacheMu.RUnlock()
+}
+
+func (c *batchAwareLinkCache) InvalidateAll() {
+	c.batcher.cacheMu.Lock()
+	c.batcher.analysisFailEpoch++
+	c.base.InvalidateAll()
+	c.batcher.cacheMu.Unlock()
+}
+
 func (b *derivedBatcher) enqueueAnalysis(ctx context.Context, row storage.AnalysisRow) error {
 	if b == nil || b.analysisCh == nil {
 		return b.analysisSingle(ctx, row)
 	}
+	b.cacheMu.RLock()
+	epoch := b.analysisFailEpoch
+	b.cacheMu.RUnlock()
+	b.lastAnalysisSaveEpoch.Store(epoch)
+
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
@@ -188,9 +292,12 @@ func (b *derivedBatcher) flushAnalysisBatch(rows []storage.AnalysisRow) {
 		return
 	}
 	// Fall back to per-row persistence so one bad row cannot discard the rest
-	// of the batch.
+	// of the batch. Any unpersisted row must invalidate the in-memory insights
+	// link cache immediately so subsequent turns do not omit unpersisted detail
+	// objects or chain onto unpersisted roots.
 	for _, row := range rows {
 		if err := b.analysisSingle(ctx, row); err != nil {
+			b.notifyAnalysisPersistFailed()
 			b.logger.Warn("insights batch save failed",
 				"audit_id", row.AuditID,
 				"error_code", "analysis_batch_save_failed",

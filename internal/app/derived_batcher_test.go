@@ -393,3 +393,334 @@ func TestInstallInsightsWiresPruneCallbackToLinkCache(t *testing.T) {
 	// Invoking the registered invalidation hook must succeed cleanly.
 	hook()
 }
+
+type fkCheckingAnalysisStore struct {
+	runtimeStore
+	mu           sync.Mutex
+	meta         map[string]storage.AnalysisAuditMeta
+	rows         map[string]storage.AnalysisRow
+	objects      map[string]storage.AnalysisDetailObject
+	failAll      atomic.Bool
+	blockFirst   chan struct{}
+	releaseFirst chan struct{}
+	fkErrors     atomic.Int32
+}
+
+func newFKCheckingAnalysisStore() *fkCheckingAnalysisStore {
+	return &fkCheckingAnalysisStore{
+		meta:    make(map[string]storage.AnalysisAuditMeta),
+		rows:    make(map[string]storage.AnalysisRow),
+		objects: make(map[string]storage.AnalysisDetailObject),
+	}
+}
+
+func (s *fkCheckingAnalysisStore) LoadAnalysisAuditMeta(_ context.Context, auditID string) (storage.AnalysisAuditMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.meta[auditID]
+	if !ok {
+		return storage.AnalysisAuditMeta{}, errors.New("missing meta")
+	}
+	return m, nil
+}
+
+func (s *fkCheckingAnalysisStore) LatestAgentRootFPR(context.Context, []byte, []byte, string) ([]byte, error) {
+	return nil, nil
+}
+
+func (s *fkCheckingAnalysisStore) HasEarlierAnalysisStep(_ context.Context, sessionID string, _ []byte, startedAtNS int64, excludeID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.rows {
+		if r.AuditID != excludeID && r.AnalysisSessionID != nil && *r.AnalysisSessionID == sessionID {
+			if m, ok := s.meta[r.AuditID]; ok && m.StartedAtNS < startedAtNS {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (s *fkCheckingAnalysisStore) ListAnalysisPrevCandidates(_ context.Context, sessionID string, _ []byte, startedAtNS int64, excludeID string, limit int) ([]storage.AnalysisLinkCandidate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []storage.AnalysisLinkCandidate
+	for _, r := range s.rows {
+		if r.AuditID == excludeID || r.AnalysisSessionID == nil || *r.AnalysisSessionID != sessionID {
+			continue
+		}
+		m := s.meta[r.AuditID]
+		if m.StartedAtNS >= startedAtNS {
+			continue
+		}
+		out = append(out, storage.AnalysisLinkCandidate{
+			AuditID:             r.AuditID,
+			StartedAtNS:         m.StartedAtNS,
+			AnalysisVersion:     r.AnalysisVersion,
+			Model:               r.Model,
+			SystemFPR:           r.SystemFPR,
+			ToolsFPR:            r.ToolsFPR,
+			EstimateTotal:       r.EstSystem + r.EstTools + r.EstUser + r.EstInjected + r.EstAssistant + r.EstReasoning + r.EstToolResult + r.EstMedia,
+			AgentParentFPR:      r.AgentParentFPR,
+			AgentRootFPR:        r.AgentRootFPR,
+			AgentLinkSource:     r.AgentLinkSource,
+			AgentLinkConfidence: r.AgentLinkConfidence,
+			DetailEnc:           r.DetailEnc,
+		})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *fkCheckingAnalysisStore) MatchSpawnHints(context.Context, [][]byte, []byte, int64, int64, string) ([]storage.SpawnHintMatch, error) {
+	return nil, nil
+}
+
+func (s *fkCheckingAnalysisStore) LoadAnalysisDetailChain(_ context.Context, root []byte, limit int) ([]storage.AnalysisDetailObject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var chain []storage.AnalysisDetailObject
+	cur := root
+	for len(cur) > 0 && (limit <= 0 || len(chain) < limit) {
+		obj, ok := s.objects[string(cur)]
+		if !ok {
+			return nil, errors.New("missing analysis_detail_objects node")
+		}
+		chain = append(chain, obj)
+		cur = obj.ParentHash
+	}
+	return chain, nil
+}
+
+func (s *fkCheckingAnalysisStore) ExistingAnalysisDetailObjects(_ context.Context, hashes [][]byte) (map[string]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := make(map[string]bool, len(hashes))
+	for _, h := range hashes {
+		if _, ok := s.objects[string(h)]; ok {
+			found[string(h)] = true
+		}
+	}
+	return found, nil
+}
+
+func (s *fkCheckingAnalysisStore) saveRowLocked(row storage.AnalysisRow) error {
+	// Enforce the same foreign key invariants as PostgreSQL: every ParentHash
+	// and DetailRoot must already exist in analysis_detail_objects or be
+	// inserted alongside this row in topological order.
+	staged := make(map[string]storage.AnalysisDetailObject, len(row.DetailObjects))
+	for _, obj := range row.DetailObjects {
+		if len(obj.ParentHash) > 0 {
+			_, inDB := s.objects[string(obj.ParentHash)]
+			_, inStaged := staged[string(obj.ParentHash)]
+			if !inDB && !inStaged {
+				s.fkErrors.Add(1)
+				return errors.New("foreign key violation on analysis_detail_objects parent_hash")
+			}
+		}
+		staged[string(obj.Hash)] = obj
+	}
+	if len(row.DetailRoot) > 0 {
+		_, inDB := s.objects[string(row.DetailRoot)]
+		_, inStaged := staged[string(row.DetailRoot)]
+		if !inDB && !inStaged {
+			s.fkErrors.Add(1)
+			return errors.New("foreign key violation on audit_analysis detail_root")
+		}
+	}
+	for k, obj := range staged {
+		s.objects[k] = obj
+	}
+	s.rows[row.AuditID] = row
+	return nil
+}
+
+func (s *fkCheckingAnalysisStore) SaveAnalysis(_ context.Context, row storage.AnalysisRow) error {
+	if s.failAll.Load() {
+		return errors.New("transient db unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveRowLocked(row)
+}
+
+func (s *fkCheckingAnalysisStore) SaveAnalysisBatch(_ context.Context, rows []storage.AnalysisRow) error {
+	if s.blockFirst != nil {
+		select {
+		case s.blockFirst <- struct{}{}:
+			<-s.releaseFirst
+		default:
+		}
+	}
+	if s.failAll.Load() {
+		return errors.New("transient db unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range rows {
+		if err := s.saveRowLocked(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestDerivedBatcherInvalidatesLinkCacheOnAsyncPersistFailure(t *testing.T) {
+	cipher, err := security.NewAESGCM(bytes.Repeat([]byte{0x77}, security.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := security.NewAnalysisFingerprinter(bytes.Repeat([]byte{0x77}, security.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Scenario A: Turn 1 enqueues and populates MemoryLinkCache before its
+	// async batch + per-row fallback fails. Cache must be invalidated so Turn 2
+	// after DB recovery does NOT omit unpersisted detail objects or chain onto
+	// an unpersisted DetailRoot.
+	store := newFKCheckingAnalysisStore()
+	store.blockFirst = make(chan struct{}, 1)
+	store.releaseFirst = make(chan struct{})
+	apiKeyFPR := bytes.Repeat([]byte{0xAA}, 32)
+	store.meta["turn-1"] = storage.AnalysisAuditMeta{AuditID: "turn-1", StartedAtNS: 1000, APIKeyFPR: apiKeyFPR}
+	store.meta["turn-2"] = storage.AnalysisAuditMeta{AuditID: "turn-2", StartedAtNS: 2000, APIKeyFPR: apiKeyFPR}
+
+	batcher := newDerivedBatcher(store, logger)
+	if batcher == nil {
+		t.Fatal("expected non-nil batcher")
+	}
+	defer batcher.Close()
+
+	linkCache := insights.NewMemoryLinkCache(0, 0, 0)
+	batcher.SetOnAnalysisPersistFailed(linkCache.InvalidateAll)
+	wrappedCache := batcher.wrapLinkCache(linkCache)
+
+	runner, err := insights.NewRunner(wrapAnalysisStore(store, batcher), cipher, insights.DefaultVocabulary(), fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.SetLinkCache(wrappedCache)
+
+	req1 := []byte(`{"model":"gpt-example","messages":[{"role":"system","content":"You are a helpful coding assistant."},{"role":"user","content":"` + strings.Repeat("turn1-context ", 30) + `"}]}`)
+	resp1 := []byte(`{"id":"r1","choices":[{"message":{"role":"assistant","content":"turn1-reply"},"finish_reason":"stop"}]}`)
+	headers := http.Header{
+		"User-Agent":   []string{"claude-code/1.0"},
+		"X-Session-Id": []string{"sess-batch-fail-test"},
+	}
+
+	// Inject failure while holding the first flush open so Turn 1 returns from
+	// AnalyzeAudit and populates linkCache BEFORE the failure lands.
+	store.failAll.Store(true)
+	if err := runner.AnalyzeAudit(context.Background(), insights.Input{
+		AuditID:          "turn-1",
+		Protocol:         "openai",
+		Endpoint:         "chat_completions",
+		Request:          req1,
+		RequestComplete:  true,
+		Response:         resp1,
+		ResponseComplete: true,
+		Headers:          headers,
+		RequestModel:     "gpt-example",
+		ResponseModel:    "gpt-example",
+	}); err != nil {
+		t.Fatalf("Turn 1 AnalyzeAudit: %v", err)
+	}
+	<-store.blockFirst
+
+	// Release the blocked flush so both batch and per-row fallback fail.
+	close(store.releaseFirst)
+	deadline := time.Now().Add(5 * time.Second)
+	for batcher.Pending() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for failed batch flush to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Verify Turn 1 was NOT persisted.
+	store.mu.Lock()
+	if len(store.rows) != 0 || len(store.objects) != 0 {
+		store.mu.Unlock()
+		t.Fatalf("expected 0 persisted rows/objects after failure, got rows=%d objects=%d", len(store.rows), len(store.objects))
+	}
+	store.mu.Unlock()
+
+	// Storage recovers: Turn 2 builds on Turn 1's transcript. Because Turn 1's
+	// async failure invalidated linkCache, Turn 2 must emit all required detail
+	// objects fresh (no FK violations against unpersisted Turn 1 nodes).
+	store.failAll.Store(false)
+	req2 := []byte(`{"model":"gpt-example","messages":[{"role":"system","content":"You are a helpful coding assistant."},{"role":"user","content":"` + strings.Repeat("turn1-context ", 30) + `"},{"role":"assistant","content":"turn1-reply"},{"role":"user","content":"follow-up question"}]}`)
+	resp2 := []byte(`{"id":"r2","choices":[{"message":{"role":"assistant","content":"turn2-reply"},"finish_reason":"stop"}]}`)
+	if err := runner.AnalyzeAudit(context.Background(), insights.Input{
+		AuditID:          "turn-2",
+		Protocol:         "openai",
+		Endpoint:         "chat_completions",
+		Request:          req2,
+		RequestComplete:  true,
+		Response:         resp2,
+		ResponseComplete: true,
+		Headers:          headers,
+		RequestModel:     "gpt-example",
+		ResponseModel:    "gpt-example",
+	}); err != nil {
+		t.Fatalf("Turn 2 AnalyzeAudit: %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for batcher.Pending() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Turn 2 flush to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if gotFK := store.fkErrors.Load(); gotFK != 0 {
+		t.Fatalf("expected 0 FK errors after cache invalidation on async failure, got %d", gotFK)
+	}
+	store.mu.Lock()
+	row2, ok := store.rows["turn-2"]
+	objCount := len(store.objects)
+	store.mu.Unlock()
+	if !ok {
+		t.Fatal("expected Turn 2 to persist cleanly after DB recovery")
+	}
+	if len(row2.DetailRoot) == 0 || objCount == 0 {
+		t.Fatalf("expected Turn 2 to persist compact detail objects, root=%d objects=%d", len(row2.DetailRoot), objCount)
+	}
+
+	// Scenario B: Race where async flush fails BEFORE Runner records the row
+	// into wrappedCache. Epoch guard must reject the stale cache writes so
+	// linkCache cannot be re-poisoned after invalidation.
+	store.failAll.Store(true)
+	if err := batcher.enqueueAnalysis(context.Background(), storage.AnalysisRow{AuditID: "race-turn"}); err != nil {
+		t.Fatalf("enqueueAnalysis: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for batcher.Pending() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for race-turn failure")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Simulate Runner arriving at lines 181-198 AFTER the async flush already
+	// failed and invalidated linkCache.
+	staleHash := bytes.Repeat([]byte{0xDE}, 32)
+	wrappedCache.WarmSessionSteps(apiKeyFPR, "race-sess", []insights.CachedStep{{Candidate: storage.AnalysisLinkCandidate{AuditID: "race-turn"}}}, false)
+	wrappedCache.RecordSessionStep(apiKeyFPR, "race-sess", insights.CachedStep{Candidate: storage.AnalysisLinkCandidate{AuditID: "race-turn"}})
+	wrappedCache.RecordAgentRootFPR(apiKeyFPR, bytes.Repeat([]byte{0x11}, 32), bytes.Repeat([]byte{0x22}, 32))
+	wrappedCache.RecordDetailObjects([][]byte{staleHash})
+
+	if linkCache.HasDetailObject(staleHash) {
+		t.Fatal("epoch guard failed: stale detail object hash re-poisoned linkCache after async failure")
+	}
+	if _, _, warmed := linkCache.GetSessionSteps(apiKeyFPR, "race-sess"); warmed {
+		t.Fatal("epoch guard failed: stale session step re-poisoned linkCache after async failure")
+	}
+	if _, ok := linkCache.GetAgentRootFPR(apiKeyFPR, bytes.Repeat([]byte{0x11}, 32)); ok {
+		t.Fatal("epoch guard failed: stale agent root re-poisoned linkCache after async failure")
+	}
+}

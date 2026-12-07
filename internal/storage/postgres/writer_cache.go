@@ -580,9 +580,9 @@ func (o *turnParentOverlay) AddTurn(entry *turnParentEntry, parentTurnID string)
 	}
 	if entry.HasKeyHash {
 		ck := convKey{entry.Protocol, entry.KeyHash}
-		o.byConvKey[ck] = insertTurnDesc(o.byConvKey[ck], entry, parentCandidateLimit)
+		o.byConvKey[ck] = insertTurnDesc(o.byConvKey[ck], entry, 0)
 	}
-	o.byProtocol[entry.Protocol] = insertTurnDesc(o.byProtocol[entry.Protocol], entry, parentCandidateLimit)
+	o.byProtocol[entry.Protocol] = insertTurnDesc(o.byProtocol[entry.Protocol], entry, 0)
 	if parentTurnID != "" {
 		o.childIncrements[parentTurnID] = append(o.childIncrements[parentTurnID], entry.RequestSeqHash)
 	}
@@ -659,9 +659,14 @@ func (o *turnParentOverlay) ProtocolCandidates(protocol string, createdAtNS int6
 	if !warmed {
 		return nil, false
 	}
-	// If the ring is full (len == parentCandidateLimit) and createdAtNS is at or
-	// below the oldest entry in the ring, there may be older DB turns before it.
-	if len(snapshot) >= parentCandidateLimit && createdAtNS <= snapshot[len(snapshot)-1].CreatedAtNS {
+	// The committed ring holds at most parentCandidateLimit newest persisted turns.
+	// It is complete for all persisted DB rows only when len(snapshot) < parentCandidateLimit.
+	// Otherwise, after filtering snapshot by entry.CreatedAtNS < createdAtNS, we must
+	// still have at least parentCandidateLimit persisted candidates before skipping PG;
+	// if any entry in a full ring was excluded by the cutoff, older persisted rows in PG
+	// may belong in the top-parentCandidateLimit window before createdAtNS.
+	complete := len(snapshot) < parentCandidateLimit
+	if !complete && countTurnsBefore(snapshot, createdAtNS) < parentCandidateLimit {
 		return nil, false
 	}
 	merged := mergeTurnListsDesc(o.byProtocol[protocol], snapshot, createdAtNS, parentCandidateLimit)
@@ -689,7 +694,8 @@ func (o *turnParentOverlay) ConvKeyCandidates(protocol string, keyHash [32]byte,
 	if !warmed {
 		return nil, false
 	}
-	if len(snapshot) >= parentCandidateLimit && createdAtNS <= snapshot[len(snapshot)-1].CreatedAtNS {
+	complete := len(snapshot) < parentCandidateLimit
+	if !complete && countTurnsBefore(snapshot, createdAtNS) < parentCandidateLimit {
 		return nil, false
 	}
 	merged := mergeTurnListsDesc(o.byConvKey[ck], snapshot, createdAtNS, parentCandidateLimit)
@@ -776,6 +782,7 @@ func (o *turnParentOverlay) Commit() {
 	}
 	for proto, list := range o.warmedProtocols {
 		c.protocolWarmed[proto] = true
+		c.byProtocol[proto] = nil
 		for _, entry := range list {
 			c.byProtocol[proto] = insertTurnDesc(c.byProtocol[proto], entry, parentCandidateLimit)
 		}
@@ -784,8 +791,11 @@ func (o *turnParentOverlay) Commit() {
 		if _, exists := c.byConvKey[ck]; !exists && len(c.byConvKey) >= c.maxEntries {
 			c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
 			c.convKeyWarmed = make(map[convKey]bool, 256)
+			c.knownEmptyDB = false
+			c.knownConvIDs = nil
 		}
 		c.convKeyWarmed[ck] = true
+		c.byConvKey[ck] = nil
 		for _, entry := range list {
 			c.byConvKey[ck] = insertTurnDesc(c.byConvKey[ck], entry, parentCandidateLimit)
 		}
@@ -798,6 +808,8 @@ func (o *turnParentOverlay) Commit() {
 			if _, exists := c.byConvKey[ck]; !exists && len(c.byConvKey) >= c.maxEntries {
 				c.byConvKey = make(map[convKey][]*turnParentEntry, 256)
 				c.convKeyWarmed = make(map[convKey]bool, 256)
+				c.knownEmptyDB = false
+				c.knownConvIDs = nil
 			}
 			c.byConvKey[ck] = insertTurnDesc(c.byConvKey[ck], entry, parentCandidateLimit)
 		}
@@ -874,15 +886,25 @@ func insertTurnDesc(list []*turnParentEntry, entry *turnParentEntry, limit int) 
 	for pos < len(list) && turnDescBefore(list[pos], entry) {
 		pos++
 	}
-	if pos >= limit {
+	if limit > 0 && pos >= limit {
 		return list
 	}
-	if len(list) < limit {
+	if limit <= 0 || len(list) < limit {
 		list = append(list, nil)
 	}
 	copy(list[pos+1:], list[pos:])
 	list[pos] = entry
 	return list
+}
+
+func countTurnsBefore(list []*turnParentEntry, beforeNS int64) int {
+	n := 0
+	for _, entry := range list {
+		if entry.CreatedAtNS < beforeNS {
+			n++
+		}
+	}
+	return n
 }
 
 func mergeTurnListsDesc(a, b []*turnParentEntry, beforeNS int64, limit int) []*turnParentEntry {
