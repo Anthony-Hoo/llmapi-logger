@@ -63,8 +63,8 @@ func TestTestsDoNotDependOnDesignDocuments(t *testing.T) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if rel == "internal/doccheck/doccheck_test.go" {
-			return nil // its allowlist names documents by design
+		if strings.HasPrefix(rel, "internal/doccheck/") {
+			return nil // this package names documents by design: an allowlist and link-check samples
 		}
 		for _, hit := range docReferences(file) {
 			if allowlist[rel+": "+hit.literal] {
