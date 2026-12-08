@@ -655,12 +655,20 @@ func (store *Store) commitBatchIsolated(batch []writeRequest) ([]error, bool, er
 	}()
 	results := make([]error, len(batch))
 	wrote := false
+	// Savepoint bookkeeping runs on a live context, like BEGIN, ROLLBACK and
+	// COMMIT. Only the operation itself observes the policy deadline: pgx
+	// reports a context that is already done when a statement reaches it as
+	// driver.ErrBadConn, which would hide the deadline from the caller.
+	bookkeeping := context.Background()
 	for index, request := range batch {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		var opTailSnap integrityTailSnapshot
 		if store.caches != nil {
 			opTailSnap = store.caches.integrity.Snapshot()
 		}
-		if _, err := transaction.Exec("SAVEPOINT writer_operation"); err != nil {
+		if _, err := transaction.ExecContext(bookkeeping, "SAVEPOINT writer_operation"); err != nil {
 			return nil, false, fmt.Errorf("postgres writer: savepoint: %w", err)
 		}
 		before := transaction.mutations
@@ -678,7 +686,7 @@ func (store *Store) commitBatchIsolated(batch []writeRequest) ([]error, bool, er
 			if !canIsolateWriteError(results[index]) {
 				return nil, false, results[index]
 			}
-			if _, err := transaction.Exec("ROLLBACK TO writer_operation"); err != nil {
+			if _, err := transaction.ExecContext(bookkeeping, "ROLLBACK TO writer_operation"); err != nil {
 				return nil, false, fmt.Errorf("postgres writer: rollback operation: %w", err)
 			}
 			if store.caches != nil {
@@ -690,7 +698,7 @@ func (store *Store) commitBatchIsolated(batch []writeRequest) ([]error, bool, er
 			}
 		}
 		wrote = wrote || transaction.mutations > before
-		if _, err := transaction.Exec("RELEASE writer_operation"); err != nil {
+		if _, err := transaction.ExecContext(bookkeeping, "RELEASE writer_operation"); err != nil {
 			return nil, false, fmt.Errorf("postgres writer: release operation: %w", err)
 		}
 	}
