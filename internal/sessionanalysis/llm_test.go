@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"llmapi-logger/internal/config"
@@ -186,6 +187,73 @@ func TestLLMClientRefusesNonLocalPeers(t *testing.T) {
 	}
 	if _, err := named.Complete(context.Background(), FacetMessages("p", false), nil); err != nil {
 		t.Fatalf("loopback name refused: %v", err)
+	}
+}
+
+// countingServer answers every request with status and counts the hits.
+func countingServer(t *testing.T, status int) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(status)
+	}))
+	t.Cleanup(server.Close)
+	return server, &hits
+}
+
+// TestLLMClientIgnoresProxyEnvironment pins the egress rule of session
+// analysis: model calls go only to the configured local or private address and
+// never through HTTP_PROXY/HTTPS_PROXY. An environment proxy would carry the
+// session packs (prompt and response text from the audit) to a third host and
+// bypass the dial-time local-address check, which only sees the proxy.
+func TestLLMClientIgnoresProxyEnvironment(t *testing.T) {
+	proxy, proxyHits := countingServer(t, http.StatusBadGateway)
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+
+	server, requests := modelServer(t, func(map[string]any) (int, string) { return http.StatusOK, "{}" })
+	port := server.URL[strings.LastIndex(server.URL, ":")+1:]
+	loopbackResolver := func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	// A host name, not a loopback literal: Go never proxies loopback literals,
+	// so only a name exercises the environment proxy.
+	client, err := NewLLMClient(llmConfig("http://model.example.internal:"+port+"/v1"), loopbackResolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fix = "session analysis model requests must not use proxy environment variables: keep Proxy nil on the LLMClient transport (llm.go), because a proxy would receive the session packs and bypass the local-address check"
+	if transport, ok := client.httpClient.Transport.(*http.Transport); !ok || transport.Proxy != nil {
+		t.Fatalf("LLMClient transport has a proxy function; %s", fix)
+	}
+	if _, err := client.Complete(context.Background(), FacetMessages("p", false), nil); err != nil {
+		t.Fatalf("direct model call failed: %v", err)
+	}
+	if hits := proxyHits.Load(); hits != 0 || len(*requests) != 1 {
+		t.Fatalf("environment proxy got %d requests, model got %d; %s", hits, len(*requests), fix)
+	}
+}
+
+// TestLLMClientDoesNotFollowRedirects pins the second half of the egress rule:
+// a redirect from the model endpoint is returned as a status error, never
+// followed. Following it would resend the session pack and the API key to a
+// host that was never configured and never passed the local-address check.
+func TestLLMClientDoesNotFollowRedirects(t *testing.T) {
+	elsewhere, elsewhereHits := countingServer(t, http.StatusOK)
+	model := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, elsewhere.URL+"/v1/chat/completions", http.StatusFound)
+	}))
+	t.Cleanup(model.Close)
+	client, err := NewLLMClient(llmConfig(model.URL+"/v1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Complete(context.Background(), FacetMessages("p", false), nil)
+	var status *StatusError
+	if hits := elsewhereHits.Load(); hits != 0 || !errors.As(err, &status) || status.Code != http.StatusFound {
+		t.Fatalf("redirect target got %d requests, err = %v; session analysis model requests must not follow redirects: keep CheckRedirect returning http.ErrUseLastResponse on the LLMClient (llm.go), so the pack and API key never reach an unconfigured host", hits, err)
 	}
 }
 

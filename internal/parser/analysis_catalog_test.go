@@ -46,7 +46,7 @@ var updateAnalysisGolden = flag.Bool("update-analysis", false, "rewrite testdata
 // would produce a different audit_analysis row, so that the backfill
 // recomputes old rows. A diff in this file is that question being asked: if
 // it changes a row field (rather than only the analyzer input), either bump
-// AnalysisVersion and record why in module 20 section 9, or say in the commit
+// AnalysisVersion and record why in the commit message, or say in the commit
 // why old rows may keep their value.
 const analysisCatalogGolden = "testdata/analysis_catalog.golden"
 
@@ -134,7 +134,7 @@ func TestAnalysisOfFixtureCatalog(t *testing.T) {
 	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(want, out.Bytes()) {
 		t.Fatalf("the analysis of the fixture catalogue changed:\n%s\n"+
-			"If a row field changed for the same evidence, insights.AnalysisVersion needs a bump (module 20 section 9); "+
+			"If a row field changed for the same evidence, insights.AnalysisVersion needs a bump, with the reason in the commit message; "+
 			"rerun with -update-analysis once that is settled.", lineDiff(string(want), out.String()))
 	}
 }

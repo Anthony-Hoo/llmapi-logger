@@ -1,12 +1,12 @@
 # 上下文洞察与 Agent 接入指南
 
-本文面向部署者和客户端使用者：怎样开关上下文洞察、实际计费从哪里来、怎样覆盖上下文窗口与词表、各客户端需要做什么，以及自研 Agent 框架怎样通过 Header 被精确归入 Agent 树。设计与算法见[模块 20](../features/20-context-insights.md)，API 与页面见[模块 10](../features/10-query-api-and-minimal-web-ui.md) §11。
+本文面向部署者和客户端使用者：怎样开关上下文洞察、实际计费从哪里来、怎样覆盖上下文窗口与词表、各客户端需要做什么，以及自研 Agent 框架怎样通过 Header 被精确归入 Agent 树。
 
 洞察是只读的派生功能：它在异步 parser 中从已审计的请求/响应计算用量、上下文构成、会话和 Agent 树，不改写任何转发字节，失败也不影响审计与解析结果。
 
 ## 1. 开关与配置
 
-配置块（字段定义以[模块 01](../features/01-configuration-and-route-boundary.md)为准）：
+配置块：
 
 ~~~yaml
 insights:
@@ -22,7 +22,7 @@ insights:
 
 ## 2. 实际计费
 
-洞察中的成本是 NewAPI 对每个请求的实际扣费，不是按价格表估算（设计见[模块 21](../features/21-newapi-billing.md)）。
+洞察中的成本是 NewAPI 对每个请求的实际扣费，不是按价格表估算。
 
 - **前提**：配置了 `newapi.access_token` 与 `newapi.user_id`（[部署说明](README.md)中的 NewAPI 管理凭证）。不配置时洞察页说明“未配置 NewAPI 管理凭据，无法获取实际计费”，Token 用量照常统计。
 - **来源**：调用者识别查询 NewAPI 日志时，同时读取消费日志的 `quota`；换算系数 `quota_per_unit` 来自 NewAPI 公开的 `/api/status`，启动时读取并每 5 分钟刷新。成本（美元）= `quota / quota_per_unit`，写入时保存当时的系数，之后修改 NewAPI 设置不会改写历史成本。
@@ -61,7 +61,7 @@ insights:
 | 基于 pi-ai SDK 的框架 | 自动压缩无需设置 | pi-ai / pi-coding-agent 自动压缩请求的系统提示词以 `You are a context summarization assistant.` 开头，默认词表据此把它识别为 `compaction` 附属请求（对任何客户端生效，包括未识别的客户端）；Agent 身份仍按 §6 加 Header |
 | 其他/自研 | 见 §6 | 在每个请求上加 `X-Agent-*` Header；可选按 §6.4 单列为一个客户端 |
 
-这些 Header 由客户端本身发送，代理只读取不改写，原样转发给 NewAPI 与上游。它们与其他 Header 一样只以 AES-256-GCM 密文存储（PostgreSQL 上每条 audit 整块加密，SQLite 和已删去的 legacy 写入路径留下的旧记录逐个值加密，[模块 09](../features/09-security-encryption-and-redaction.md) §5.2），明文列里只有不可反查的 keyed 指纹。
+这些 Header 由客户端本身发送，代理只读取不改写，原样转发给 NewAPI 与上游。它们与其他 Header 一样只以 AES-256-GCM 密文存储（PostgreSQL 上每条 audit 整块加密，SQLite 和已删去的 legacy 写入路径留下的旧记录逐个值加密），明文列里只有不可反查的 keyed 指纹。
 
 ## 6. 自研 Agent 的 Header 约定
 
@@ -264,5 +264,5 @@ clients:
 2. 压缩/标题请求应出现在对应节点的“附属请求”计数里，而不是新的子 Agent。
 3. 树没有出现：确认 `X-Agent-Id` 在同一 Agent 内保持不变、`X-Agent-Session-Id` 在整棵树内相同；只有一个节点的会话不是树。树被拆成几棵、或树里出现“父 Agent 不在范围内或尚未分析”的占位节点：通常是缺 `X-Agent-Session-Id` 且三层以上的树乱序到达（§6），或父 Agent 的请求尚未分析、已过期、不在当前身份可见范围内。
 4. 节点没有名字：确认该 Agent 的非附属请求带 `X-Agent-Name`（≤ 64 字节）；名字从节点最新一条非附属请求读取，只在压缩请求上带名字不会显示。
-5. 洞察页为空：检查 `insights.enabled`，以及日志中是否出现 `analysis_failed`、`analysis_save_failed`、`request_headers_load_failed`（见[模块 13](../features/13-observability-health-and-lifecycle.md)）。历史记录由后台回填补齐，大库需要一段时间。
+5. 洞察页为空：检查 `insights.enabled`，以及日志中是否出现 `analysis_failed`、`analysis_save_failed`、`request_headers_load_failed`。历史记录由后台回填补齐，大库需要一段时间。
 6. 成本为空或大量“未计费”：确认已配置 `newapi.access_token`/`user_id`，并检查日志中的 `newapi_status_refresh_failed`、`caller_lookup_failed`、`billing_rate_missing`；占用率为空时按 §3 补充 `context_windows`。

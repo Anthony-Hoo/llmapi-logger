@@ -39,7 +39,7 @@ audit:
   staging:
     dir: /staging
     max_bytes: 4294967296
-# Cold archive (doc/features/26-cold-archive.md); see audit-proxy.example.yaml.
+# Cold archive; see audit-proxy.example.yaml.
 # Off by default. This version only exports: with a mode other than off,
 # retention stops deleting and the hot database keeps growing. compose.yaml
 # mounts the audit-archive volume at /archive; the image creates it owned by

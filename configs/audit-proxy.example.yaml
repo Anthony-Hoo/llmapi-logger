@@ -39,7 +39,7 @@ insights:
   # Optional per-model context-window overrides in tokens, e.g.
   # my-gateway-alias: 200000
   context_windows: {}
-# Optional organisation project reports (doc/features/23). Off by default;
+# Optional organisation project reports. Off by default;
 # enabling it requires newapi.access_token/user_id and insights.enabled.
 # Groups, projects and rules are managed in the admin UI, not here.
 # An administrator can change idle_gap_seconds, ranked_clients and the anomaly
@@ -51,7 +51,7 @@ org_reports:
   week_start: monday
   idle_gap_seconds: 180
 
-# Session analysis (doc/features/24-session-analysis.md): a daily batch of
+# Session analysis: a daily batch of
 # deterministic per-session signals, plus optional facets from a LOCAL model.
 # Requires insights. The llm block only accepts loopback/private endpoints
 # unless allow_non_local is set.
@@ -80,7 +80,7 @@ session_analysis:
     timeout_seconds: 120
     max_sessions_per_run: 300
 
-# Agent access (doc/features/25-agent-access.md): a token-authenticated facade
+# Agent access: a token-authenticated facade
 # under /api/agent/ for the llmaudit command-line client. Off by default and
 # the whole section may be omitted. Deploy a version that contains this module
 # BEFORE adding the section: configuration loading is strict, so an older
@@ -119,7 +119,7 @@ audit:
     dir: /var/lib/llmapi-logger/staging
     max_bytes: 4294967296
 
-# Cold archive (doc/features/26-cold-archive.md). Off by default and the whole
+# Cold archive. Off by default and the whole
 # section may be omitted. Once a day it exports the audits and gaps retention
 # would delete into dir: plaintext lines, gzip, framed encryption under keys
 # derived from key_path, and a signed plaintext manifest per bundle. No

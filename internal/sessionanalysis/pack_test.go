@@ -2,7 +2,6 @@ package sessionanalysis
 
 import (
 	"bytes"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -327,19 +326,5 @@ func TestEstimateTokens(t *testing.T) {
 	}
 	if got := EstimateTokens("中a"); got != 2 {
 		t.Fatalf("mixed = %d", got)
-	}
-}
-
-// The design document shows examples A and B verbatim (doc 24 section 6.11).
-func TestDesignDocShowsTheGoldenPacks(t *testing.T) {
-	doc, err := os.ReadFile("../../doc/features/24-session-analysis.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := strings.ReplaceAll(string(doc), "\r\n", "\n")
-	for name, golden := range map[string]string{"A": codexGolden, "B": claudeGolden} {
-		if !strings.Contains(text, golden) {
-			t.Errorf("doc 24 section 6.11 example %s differs from the golden pack", name)
-		}
 	}
 }

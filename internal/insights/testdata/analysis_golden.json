@@ -1,0 +1,449 @@
+{
+  "analysis_version": 9,
+  "cases": [
+    {
+      "name": "openai_chat",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 10,
+          "tool_defs": 3,
+          "tool_results": 1,
+          "media": 1
+        },
+        "Estimate": {
+          "system": 12,
+          "tools": 104,
+          "user": 26,
+          "injected": 21,
+          "assistant": 13,
+          "reasoning": 0,
+          "tool_result": 11,
+          "media": 85
+        },
+        "FirstEventNS": 1000,
+        "GenerationNS": 4000,
+        "MaxOutputTokens": 4096,
+        "Model": "gpt-test",
+        "ResponseKinds": 4,
+        "ResponseToolCalls": 0,
+        "SessionKeyFPR": "QSxsfC+MwiYRBKxfXgdITyyRNbjj61SQUtAUyf8wjkQ=",
+        "SessionKeySource": "explicit",
+        "SpawnHintFPRs": null,
+        "StopReason": "end_turn",
+        "SystemFPR": "+VdX+yyP0KQzHMDqdZOuZhgBVHgyqA7NvVR0ZJEk+rw=",
+        "ToolKindCounts": {},
+        "ToolsFPR": "zZZknT1FTKhjrHheBhnjm9DcO3pmYBxZlr7HD/wDgmg=",
+        "TurnStart": true,
+        "Usage": {
+          "uncached_input": 120,
+          "cache_read": 30,
+          "cache_write": null,
+          "output": 17,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 system/system role=system tokens=12 label=\"\"",
+          "1 injected/text role=developer tokens=21 label=\"\u003cenvironment_context\u003e\"",
+          "2 tools/tool_def role=system tokens=33 label=\"shell\"",
+          "3 tools/tool_def role=system tokens=37 label=\"mcp__github__create_issue\"",
+          "4 tools/tool_def role=system tokens=34 label=\"lookup_customer\"",
+          "5 user/text role=user tokens=12 label=\"\"",
+          "6 media/image role=user tokens=85 label=\"image\"",
+          "7 assistant/tool_call role=assistant tokens=13 label=\"shell\"",
+          "8 tool_result/tool_result role=tool tokens=11 label=\"shell\"",
+          "9 user/text role=user tokens=14 label=\"\""
+        ],
+        "tools": [
+          "shell tokens=33 source=builtin",
+          "mcp__github__create_issue tokens=37 source=mcp:github",
+          "lookup_customer tokens=34 source=custom"
+        ],
+        "file_ops": [],
+        "summaries": "sha256:10a9fc79981fa3e3",
+        "item_fprs": "sha256:88cfb96af5680e44"
+      }
+    },
+    {
+      "name": "openai_responses",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 9,
+          "tool_defs": 2,
+          "tool_results": 1,
+          "media": 0
+        },
+        "Estimate": {
+          "system": 13,
+          "tools": 36,
+          "user": 21,
+          "injected": 20,
+          "assistant": 14,
+          "reasoning": 9,
+          "tool_result": 9,
+          "media": 0
+        },
+        "FirstEventNS": null,
+        "GenerationNS": null,
+        "MaxOutputTokens": 2000,
+        "Model": "gpt-resp",
+        "ResponseKinds": 2,
+        "ResponseToolCalls": 1,
+        "SessionKeyFPR": "384G+vvy5Vcvv8xGYOmhjc7aHr8XXIkhZi3GsWb5lK4=",
+        "SessionKeySource": "inferred",
+        "SpawnHintFPRs": null,
+        "StopReason": "tool_use",
+        "SystemFPR": "rztuFPmQd2OP2SBrSjTX24mosNs1ifkW2JbD8an5HKY=",
+        "ToolKindCounts": {
+          "shell": 1
+        },
+        "ToolsFPR": "8ZbCyiRkbaBWzomqFQUpor+eBDwXQoQaI475FDancFA=",
+        "TurnStart": true,
+        "Usage": {
+          "uncached_input": null,
+          "cache_read": null,
+          "cache_write": null,
+          "output": null,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 system/system role=system tokens=13 label=\"\"",
+          "1 injected/text role=developer tokens=20 label=\"\u003cuser_instructions\u003e\"",
+          "2 tools/tool_def role=system tokens=26 label=\"apply_patch\"",
+          "3 tools/tool_def role=system tokens=10 label=\"web_search\"",
+          "4 user/text role=user tokens=11 label=\"\"",
+          "5 reasoning/thinking role=assistant tokens=9 label=\"\"",
+          "6 assistant/tool_call role=assistant tokens=14 label=\"shell\"",
+          "7 tool_result/tool_result role=tool tokens=9 label=\"shell\"",
+          "8 user/text role=user tokens=10 label=\"\""
+        ],
+        "tools": [
+          "apply_patch tokens=26 source=builtin",
+          "web_search tokens=10 source=custom"
+        ],
+        "file_ops": [
+          "shell shell \"\" +0 -0"
+        ],
+        "summaries": "sha256:449c841397fa43eb",
+        "item_fprs": "sha256:58a8987a9c9c6ac6"
+      }
+    },
+    {
+      "name": "openai_completions",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 2,
+          "tool_defs": 0,
+          "tool_results": 0,
+          "media": 0
+        },
+        "Estimate": {
+          "system": 0,
+          "tools": 0,
+          "user": 20,
+          "injected": 0,
+          "assistant": 0,
+          "reasoning": 0,
+          "tool_result": 0,
+          "media": 0
+        },
+        "FirstEventNS": null,
+        "GenerationNS": null,
+        "MaxOutputTokens": 64,
+        "Model": "",
+        "ResponseKinds": 0,
+        "ResponseToolCalls": 0,
+        "SessionKeyFPR": "z0EOThapwBAcvdnTda86rnN8Hn9jo6b2orem6cupBJI=",
+        "SessionKeySource": "inferred",
+        "SpawnHintFPRs": null,
+        "StopReason": "",
+        "SystemFPR": null,
+        "ToolKindCounts": {},
+        "ToolsFPR": null,
+        "TurnStart": true,
+        "Usage": {
+          "uncached_input": null,
+          "cache_read": null,
+          "cache_write": null,
+          "output": null,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 user/text role=user tokens=12 label=\"\"",
+          "1 user/text role=user tokens=8 label=\"\""
+        ],
+        "tools": [],
+        "file_ops": [],
+        "summaries": "sha256:672d1ad02075aa81",
+        "item_fprs": "sha256:a5b635ba557e26f5"
+      }
+    },
+    {
+      "name": "anthropic_claude_code",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 11,
+          "tool_defs": 3,
+          "tool_results": 1,
+          "media": 0
+        },
+        "Estimate": {
+          "system": 33,
+          "tools": 74,
+          "user": 10,
+          "injected": 21,
+          "assistant": 22,
+          "reasoning": 11,
+          "tool_result": 11,
+          "media": 0
+        },
+        "FirstEventNS": null,
+        "GenerationNS": null,
+        "MaxOutputTokens": 8192,
+        "Model": "claude-test",
+        "ResponseKinds": 3,
+        "ResponseToolCalls": 1,
+        "SessionKeyFPR": "d+hWVqgzwZAxsoSS0hNBu7UwnFYN5oyymWIwvG3lRTg=",
+        "SessionKeySource": "explicit",
+        "SpawnHintFPRs": null,
+        "StopReason": "tool_use",
+        "SystemFPR": "bMKeZu+oe19uoizEAvTtd69FNDsMzLbrn0bj3Jd3gmw=",
+        "ToolKindCounts": {
+          "file_write": 1
+        },
+        "ToolsFPR": "8wFi+jDwiHUdaOx8aEDyofWLGbhHtswt3dHP4qkZopg=",
+        "TurnStart": false,
+        "Usage": {
+          "uncached_input": null,
+          "cache_read": null,
+          "cache_write": null,
+          "output": null,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 system/system role=system tokens=23 label=\"\"",
+          "1 system/system role=system tokens=10 label=\"\"",
+          "2 tools/tool_def role=system tokens=23 label=\"Read\"",
+          "3 tools/tool_def role=system tokens=23 label=\"Edit\"",
+          "4 tools/tool_def role=system tokens=28 label=\"mcp__my__server__do_thing\"",
+          "5 injected/text role=user tokens=21 label=\"\u003csystem-reminder\u003e\"",
+          "6 user/text role=user tokens=10 label=\"\"",
+          "7 reasoning/thinking role=assistant tokens=11 label=\"\"",
+          "8 assistant/text role=assistant tokens=9 label=\"\"",
+          "9 assistant/tool_call role=assistant tokens=13 label=\"Read\"",
+          "10 tool_result/tool_result role=tool tokens=11 label=\"Read\""
+        ],
+        "tools": [
+          "Read tokens=23 source=builtin",
+          "Edit tokens=23 source=builtin",
+          "mcp__my__server__do_thing tokens=28 source=mcp:my__server"
+        ],
+        "file_ops": [
+          "Edit write \"a.go\" +1 -2"
+        ],
+        "summaries": "sha256:6a1fc3d85ff600fd",
+        "item_fprs": "sha256:bbc4a13eaa51afb8"
+      }
+    },
+    {
+      "name": "gemini_generate",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 8,
+          "tool_defs": 2,
+          "tool_results": 1,
+          "media": 1
+        },
+        "Estimate": {
+          "system": 11,
+          "tools": 34,
+          "user": 13,
+          "injected": 0,
+          "assistant": 11,
+          "reasoning": 10,
+          "tool_result": 11,
+          "media": 258
+        },
+        "FirstEventNS": null,
+        "GenerationNS": null,
+        "MaxOutputTokens": 1024,
+        "Model": "gemini-test",
+        "ResponseKinds": 2,
+        "ResponseToolCalls": 1,
+        "SessionKeyFPR": "YsOaDiru0ZqtqGyFFXw/E3D9N9WCEnHBBJflsK+XhvU=",
+        "SessionKeySource": "inferred",
+        "SpawnHintFPRs": null,
+        "StopReason": "tool_use",
+        "SystemFPR": "WRdsquAEkAfhcKdt7Sgwi2xqO9rg6w5nSxlHjgZSlPE=",
+        "ToolKindCounts": {
+          "other": 1
+        },
+        "ToolsFPR": "CHgA8dPuTX+FxhlZc6MkEsXCrPZgJQdfwq7IiD21ZVQ=",
+        "TurnStart": false,
+        "Usage": {
+          "uncached_input": null,
+          "cache_read": null,
+          "cache_write": null,
+          "output": null,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 system/system role=system tokens=11 label=\"\"",
+          "1 tools/tool_def role=system tokens=25 label=\"get_weather\"",
+          "2 tools/tool_def role=system tokens=9 label=\"googleSearch\"",
+          "3 user/text role=user tokens=13 label=\"\"",
+          "4 media/image role=user tokens=258 label=\"image/png\"",
+          "5 reasoning/thinking role=assistant tokens=10 label=\"\"",
+          "6 assistant/tool_call role=assistant tokens=11 label=\"get_weather\"",
+          "7 tool_result/tool_result role=tool tokens=11 label=\"get_weather\""
+        ],
+        "tools": [
+          "get_weather tokens=25 source=custom",
+          "googleSearch tokens=9 source=custom"
+        ],
+        "file_ops": [],
+        "summaries": "sha256:0245a60fa0d8ff7a",
+        "item_fprs": "sha256:43936196bea19835"
+      }
+    },
+    {
+      "name": "gemini_stream",
+      "analysis": {
+        "Agent": {
+          "client": "",
+          "role": ""
+        },
+        "ChildHintFPRs": null,
+        "Counts": {
+          "items": 8,
+          "tool_defs": 2,
+          "tool_results": 1,
+          "media": 1
+        },
+        "Estimate": {
+          "system": 11,
+          "tools": 34,
+          "user": 13,
+          "injected": 0,
+          "assistant": 11,
+          "reasoning": 10,
+          "tool_result": 11,
+          "media": 258
+        },
+        "FirstEventNS": null,
+        "GenerationNS": null,
+        "MaxOutputTokens": 1024,
+        "Model": "",
+        "ResponseKinds": 0,
+        "ResponseToolCalls": 0,
+        "SessionKeyFPR": "YsOaDiru0ZqtqGyFFXw/E3D9N9WCEnHBBJflsK+XhvU=",
+        "SessionKeySource": "inferred",
+        "SpawnHintFPRs": null,
+        "StopReason": "length",
+        "SystemFPR": "WRdsquAEkAfhcKdt7Sgwi2xqO9rg6w5nSxlHjgZSlPE=",
+        "ToolKindCounts": {},
+        "ToolsFPR": "CHgA8dPuTX+FxhlZc6MkEsXCrPZgJQdfwq7IiD21ZVQ=",
+        "TurnStart": false,
+        "Usage": {
+          "uncached_input": null,
+          "cache_read": null,
+          "cache_write": null,
+          "output": null,
+          "reasoning": null
+        },
+        "Version": 9
+      },
+      "detail": {
+        "items": [
+          "0 system/system role=system tokens=11 label=\"\"",
+          "1 tools/tool_def role=system tokens=25 label=\"get_weather\"",
+          "2 tools/tool_def role=system tokens=9 label=\"googleSearch\"",
+          "3 user/text role=user tokens=13 label=\"\"",
+          "4 media/image role=user tokens=258 label=\"image/png\"",
+          "5 reasoning/thinking role=assistant tokens=10 label=\"\"",
+          "6 assistant/tool_call role=assistant tokens=11 label=\"get_weather\"",
+          "7 tool_result/tool_result role=tool tokens=11 label=\"get_weather\""
+        ],
+        "tools": [
+          "get_weather tokens=25 source=custom",
+          "googleSearch tokens=9 source=custom"
+        ],
+        "file_ops": [],
+        "summaries": "sha256:0245a60fa0d8ff7a",
+        "item_fprs": "sha256:43936196bea19835"
+      }
+    }
+  ],
+  "agents": [
+    {
+      "name": "codex_subagent",
+      "identity": {
+        "client": "codex",
+        "role": "subagent",
+        "root_id": "root-a",
+        "node_id": "child-b",
+        "parent_id": "root-a",
+        "link_source": "header",
+        "confidence": 100
+      }
+    },
+    {
+      "name": "claude_code_agent",
+      "identity": {
+        "client": "claude_code",
+        "role": "subagent",
+        "root_id": "cc-root",
+        "node_id": "cc-agent",
+        "parent_id": "cc-root",
+        "link_source": "header",
+        "confidence": 100
+      }
+    },
+    {
+      "name": "unknown_client",
+      "identity": {
+        "client": "unknown",
+        "role": "main"
+      }
+    }
+  ]
+}

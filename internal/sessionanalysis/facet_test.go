@@ -3,6 +3,7 @@ package sessionanalysis
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,44 @@ import (
 	"llmapi-logger/internal/conversation"
 	"llmapi-logger/internal/storage"
 )
+
+// facetPromptHashes pins, per PromptVersion, the sha256 of everything fixed
+// that a facet call sends: the session and digest prompt prefixes (rules and
+// example), the message layout around the pack, and both JSON schemas.
+var facetPromptHashes = map[string]string{
+	"facet-v1": "e04a4e9cbd58689787d0e088de4143b01139852fe5a9e6f9e682ffa41ea183e8",
+}
+
+// TestFacetPromptIsPinnedToPromptVersion enforces the rule that any change to
+// the fixed facet prompt, its example or its schema bumps PromptVersion.
+// Stored facets and calibrations are keyed by PromptVersion and only facets of
+// an older version are recomputed, so an unbumped change would leave facets
+// from two different prompts under one key, mixed in reports and calibration.
+func TestFacetPromptIsPinnedToPromptVersion(t *testing.T) {
+	hash := sha256.New()
+	for _, digest := range []bool{false, true} {
+		messages, err := json.Marshal(FacetMessages("", digest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		schema, err := json.Marshal(FacetSchema(digest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash.Write(append(messages, 0))
+		hash.Write(append(schema, 0))
+	}
+	got := hex.EncodeToString(hash.Sum(nil))
+	want, ok := facetPromptHashes[PromptVersion]
+	if !ok {
+		t.Fatalf("no pinned prompt hash for PromptVersion %q: add %q: %q to facetPromptHashes in internal/sessionanalysis/facet_test.go", PromptVersion, PromptVersion, got)
+	}
+	if got != want {
+		t.Fatalf("the facet prompt, example or schema changed but PromptVersion is still %q: "+
+			"bump the version constant PromptVersion (internal/sessionanalysis/facet.go) so old facets are recomputed, "+
+			"then regenerate the pin by adding the new version with hash %q to facetPromptHashes in internal/sessionanalysis/facet_test.go", PromptVersion, got)
+	}
+}
 
 func TestParseFacetValidatesAgainstTheSchema(t *testing.T) {
 	vocab, _ := testVocabularies(t)

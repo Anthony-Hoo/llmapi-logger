@@ -9,21 +9,6 @@ import (
 	"fmt"
 )
 
-// developerVisibleBlockCodes lists the locally rejected requests a developer
-// session may still read.
-//
-// The rule is deliberately an allow list rather than "hide 401 responses":
-// blocked_by and block_code describe the protection policy itself, so every
-// interceptor rejection is hidden by default and a new interceptor stays hidden
-// until someone explicitly decides its block code is safe to expose. Inverting
-// this into a deny list would silently leak the next policy interceptor that
-// blocks with a status other than 401.
-//
-// body_too_large is listed because a request-size limit is a property of the
-// caller's own request rather than of the site's protection rules, and seeing it
-// is what lets a developer fix their agent.
-var developerVisibleBlockCodes = []string{"body_too_large"}
-
 // AuditScope restricts every read to the audits produced by one NewAPI user API
 // key. Fingerprint is required; TokenID additionally admits records that were
 // attributed through the NewAPI request log before this database ever stored
@@ -34,21 +19,6 @@ type AuditScope = storage.AuditScope
 // read by the primary key so detail endpoints can authorize without paying for
 // the full detail projection.
 type AuditScopeRow = storage.AuditScopeRow
-
-func visibleToDeveloper(forwardStatus string, blockCode *string) bool {
-	if forwardStatus != ForwardRejected {
-		return true
-	}
-	if blockCode == nil {
-		return false
-	}
-	for _, code := range developerVisibleBlockCodes {
-		if *blockCode == code {
-			return true
-		}
-	}
-	return false
-}
 
 // condition renders the same rule as SQL, for the audit list query. The list
 // already joins token_links as t and audit_records as a.
@@ -65,9 +35,9 @@ func scopeConditionWithAliases(scope *AuditScope, auditAlias, tokenAlias string)
 	}
 	visible := auditAlias + ".forward_status <> ?"
 	arguments = append(arguments, ForwardRejected)
-	if len(developerVisibleBlockCodes) > 0 {
-		visible = "(" + visible + " OR " + auditAlias + ".block_code IN (" + placeholders(len(developerVisibleBlockCodes)) + "))"
-		for _, code := range developerVisibleBlockCodes {
+	if len(storage.DeveloperVisibleBlockCodes) > 0 {
+		visible = "(" + visible + " OR " + auditAlias + ".block_code IN (" + placeholders(len(storage.DeveloperVisibleBlockCodes)) + "))"
+		for _, code := range storage.DeveloperVisibleBlockCodes {
 			arguments = append(arguments, code)
 		}
 	}

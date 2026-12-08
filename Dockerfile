@@ -33,10 +33,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     chmod 0700 /out/private/staging /out/private/archive
 
 
-# Agent access Skill packages (doc/features/25-agent-access-contract.md
-# section 5): llmaudit cross-compiled for five platforms, one reproducible zip
-# per platform and manifest.json. The server serves them from agent-packages
-# next to its binary, i.e. /agent-packages in the final image.
+# Agent access Skill packages: llmaudit cross-compiled for five platforms, one
+# reproducible zip per platform and manifest.json. The server serves them from
+# agent-packages next to its binary, i.e. /agent-packages in the final image.
 FROM go-build AS agent-packages
 
 COPY skill/ ./skill/

@@ -7,9 +7,60 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"testing"
+
+	"llmapi-logger/internal/archive"
 )
 
-// These tests need a real PostgreSQL (TEST_DATABASE_URL) and skip otherwise.
+// archiveStampExemptTables are the archived tables deliberately left out of
+// archiveStampTables, each with the reason a write to it cannot change an
+// exported audit before removal.
+var archiveStampExemptTables = map[string]string{
+	"content_objects":       "content addressed and never updated; GC cannot delete a row a member still references (foreign key RESTRICT)",
+	"binary_objects":        "content addressed and never updated; GC cannot delete a row a member still references (foreign key RESTRICT)",
+	"content_binary_refs":   "insert-only reference rows between content-addressed objects (ON CONFLICT DO NOTHING); existing rows never change",
+	"content_external_refs": "insert-only reference rows of content-addressed objects (ON CONFLICT DO NOTHING); existing rows never change",
+	"conversations":         "shared by many audits; the only update is updated_at_ns on a new turn, and that column is not archived",
+	"audit_gaps":            "not per-audit and insert-only; gaps are archived and removed by gap segment, not by audit",
+}
+
+// Every table the archive exports per audit (archive.ArchivedTables and
+// archive.AlternateStorageTables) must be in archiveStampTables or in
+// archiveStampExemptTables with a reason. Removal after export compares the
+// change stamp taken at export with one taken just before the delete; a
+// table missing from the stamp lets a row that changed after export (a
+// billing backfill, an identity upgrade, a lineage checkpoint) pass that
+// check, so hot data that differs from the archive is deleted for good.
+// TestArchiveChangeStampTracksEveryWriteToTheAudit only walks
+// archiveStampTables and cannot notice a table that was never added. This
+// test compares Go variables and needs no PostgreSQL.
+func TestArchiveStampTablesCoverArchivedTables(t *testing.T) {
+	stamped := make(map[string]bool, len(archiveStampTables))
+	for _, table := range archiveStampTables {
+		stamped[table.name] = true
+	}
+	exported := make(map[string]bool)
+	for _, table := range append(append([]string(nil), archive.ArchivedTables...), archive.AlternateStorageTables...) {
+		exported[table] = true
+		_, exempt := archiveStampExemptTables[table]
+		switch {
+		case stamped[table] && exempt:
+			t.Errorf("table %s is both in archiveStampTables and in archiveStampExemptTables; remove it from archiveStampExemptTables.", table)
+		case !stamped[table] && !exempt:
+			t.Errorf("archived table %s is not covered by the archive change stamp, so removal could delete hot rows that changed after export; "+
+				"add it to archiveStampTables in archive_stamp.go (with its primary key), or to archiveStampExemptTables with the reason its rows cannot change after export.", table)
+		}
+	}
+	for table, reason := range archiveStampExemptTables {
+		if !exported[table] {
+			t.Errorf("archiveStampExemptTables lists %s, which is not an archived table; remove the stale exemption.", table)
+		}
+		if reason == "" {
+			t.Errorf("archiveStampExemptTables lists %s without a reason; say why its rows cannot change after export.", table)
+		}
+	}
+}
+
+// The tests below need a real PostgreSQL (TEST_DATABASE_URL) and skip otherwise.
 
 func stampOf(t *testing.T, store *Store, auditID string) [32]byte {
 	t.Helper()
