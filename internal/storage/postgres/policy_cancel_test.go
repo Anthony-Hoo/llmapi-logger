@@ -17,6 +17,12 @@ import (
 // driver and pgconn looks again before it sends anything, so sweeping n places
 // the cancellation before, between and after those checks without relying on
 // scheduler timing.
+//
+// That only holds while every Done call is made by the writer goroutine. A
+// statement run through Exec satisfies it. One that returns rows does not:
+// database/sql starts a goroutine per Rows that asks for Done whenever it is
+// scheduled, possibly after the transaction has committed. The swept
+// operations therefore use Exec only.
 type cancelAtObservation struct {
 	context.Context
 	cancel context.CancelFunc
@@ -41,7 +47,21 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 	store, _ := openTestStore(t)
 	background := context.Background()
 	backend := writerBackendPID(t, store)
-	audits, committed := 0, 0
+	audits := 0
+
+	created, err := store.CreateContentPolicyRule(background, contentPolicyTestRule(0, "initial", 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ruleName := func() string {
+		t.Helper()
+		var name string
+		if err := store.readerDB.QueryRowContext(background,
+			`SELECT name FROM content_policy_rules WHERE id = $1`, created.ID).Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
 
 	run := func(name string, at int32, request writeRequest, operation context.Context) error {
 		request.policy = &policyWrite{ctx: operation}
@@ -51,9 +71,6 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 		}
 		select {
 		case err := <-request.ack:
-			if err == nil {
-				committed++
-			}
 			return err
 		case <-time.After(storeWait):
 			t.Fatalf("%s at=%d: policy write hung", name, at)
@@ -63,7 +80,8 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 
 	// sweep repeats one policy write, cancelling it one context check later each
 	// time, until a run finishes without reaching its cancellation point.
-	sweep := func(name string, uncancelled error, build func(label string) writeRequest) {
+	// renames reports whether a committed run stores its label as the rule name.
+	sweep := func(name string, uncancelled error, renames bool, build func(label string) writeRequest) {
 		const maxObservations = 64
 		cancelled := 0
 		for at := int32(0); ; at++ {
@@ -73,7 +91,8 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 			// pgx drops a cached statement when it fails, and preparing it again
 			// adds context checks. An uncancelled run first puts the statement
 			// back, so every swept run makes the same checks in the same order.
-			if err := run(name, at, build(fmt.Sprintf("warm-%d", at)), background); !errors.Is(err, uncancelled) {
+			warm := fmt.Sprintf("%s-warm-%d", name, at)
+			if err := run(name, at, build(warm), background); !errors.Is(err, uncancelled) {
 				t.Fatalf("%s at=%d: warm-up policy write: err=%v, want %v", name, at, err, uncancelled)
 			}
 			inner, cancel := context.WithCancel(background)
@@ -81,7 +100,8 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 			if at == 0 {
 				cancel() // expired after admission, before the writer starts it
 			}
-			err := run(name, at, build(fmt.Sprintf("cancel-%d", at)), operation)
+			swept := fmt.Sprintf("%s-cancel-%d", name, at)
+			err := run(name, at, build(swept), operation)
 			fired := operation.Err() != nil
 			cancel()
 
@@ -93,6 +113,16 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 			}
 			if !fired && !errors.Is(err, uncancelled) {
 				t.Fatalf("%s at=%d: uncancelled policy write: err=%v, want %v", name, at, err, uncancelled)
+			}
+			if renames {
+				// A cancelled write is rolled back; an uncancelled one commits.
+				want := swept
+				if fired {
+					want = warm
+				}
+				if got := ruleName(); got != want {
+					t.Fatalf("%s at=%d: rule name %q, want %q", name, at, got, want)
+				}
 			}
 
 			if store.fenced.Load() {
@@ -130,17 +160,17 @@ func TestPolicyCancellationAtEveryContextCheckKeepsWriterSession(t *testing.T) {
 		}
 	}
 
-	// Commits when it is not cancelled: SAVEPOINT, INSERT, RELEASE.
-	sweep("create", nil, func(label string) writeRequest {
-		rule := contentPolicyTestRule(0, label, 100)
-		return writeRequest{kind: writeCreateContentPolicyRule, data: policyRulePointer(rule)}
+	// Commits when it is not cancelled: SAVEPOINT, UPDATE, RELEASE.
+	sweep("update", nil, true, func(label string) writeRequest {
+		rule := contentPolicyTestRule(created.ID, label, 200)
+		return writeRequest{kind: writeUpdateContentPolicyRule, data: rule}
 	})
 	// Deleting a missing rule is isolated: SAVEPOINT, DELETE, ROLLBACK TO, RELEASE.
-	sweep("delete-missing", contentpolicy.ErrNotFound, func(string) writeRequest {
+	sweep("delete-missing", contentpolicy.ErrNotFound, false, func(string) writeRequest {
 		return writeRequest{kind: writeDeleteContentPolicyRule, data: int64(1) << 40}
 	})
 
-	assertTableCount(t, store.readerDB, "content_policy_rules", committed)
+	assertTableCount(t, store.readerDB, "content_policy_rules", 1)
 	assertTableCount(t, store.readerDB, "audit_records", audits)
 }
 
