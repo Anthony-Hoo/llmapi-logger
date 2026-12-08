@@ -188,6 +188,10 @@ func TestConstraintClausesWithoutNotValid(t *testing.T) {
 		{`ALTER TABLE a ADD COLUMN "check" TEXT;`, nil},
 		{"ALTER TABLE a ADD CONSTRAINT c CHECK (b <> 'NOT VALID');", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (b <> 'NOT VALID')"}},
 		{"COMMENT ON TABLE a IS 'alter table a add check later';", nil},
+		{"ALTER TABLE a ADD CONSTRAINT c CHECK (NOT valid);", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (NOT valid)"}},
+		{"ALTER TABLE a ADD CONSTRAINT c CHECK ((NOT valid) OR x > 0) NOT VALID;", nil},
+		{"ALTER TABLE a ADD COLUMN ready BOOLEAN DEFAULT (status IN ('check', 'references'));", nil},
+		{"ALTER TABLE a ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES t (b) NOT VALID, ADD CONSTRAINT g FOREIGN KEY (c) REFERENCES t (c);", []string{"ADD CONSTRAINT g FOREIGN KEY (c) REFERENCES t (c)"}},
 	} {
 		got := constraintClausesWithoutNotValid(test.sql)
 		if strings.Join(got, "\n") != strings.Join(test.want, "\n") {
@@ -265,15 +269,40 @@ func constraintClausesWithoutNotValid(sql string) []string {
 			continue
 		}
 		for _, clause := range splitTopLevel(statement, ',') {
-			// Keywords count only outside quotes: DEFAULT 'check' adds no
-			// constraint, and CHECK (x <> 'NOT VALID') is not NOT VALID.
-			syntax := maskSQLQuoted(clause)
+			// Keywords count only outside quotes and parentheses: DEFAULT
+			// 'check' adds no constraint, and neither CHECK (x <> 'NOT VALID')
+			// nor CHECK (NOT valid) carries the NOT VALID modifier.
+			syntax := maskSQLParenthesized(maskSQLQuoted(clause))
 			if addClausePattern.MatchString(syntax) && constraintKindPattern.MatchString(syntax) && !notValidPattern.MatchString(syntax) {
 				found = append(found, strings.TrimSpace(whitespaceRunPattern.ReplaceAllString(clause, " ")))
 			}
 		}
 	}
 	return found
+}
+
+// maskSQLParenthesized replaces everything inside parentheses with
+// underscores, keeping the outermost parentheses and the length. Its input has
+// been through maskSQLQuoted, so a parenthesis inside a literal is gone.
+func maskSQLParenthesized(sql string) string {
+	masked := []byte(sql)
+	depth := 0
+	for index, character := range masked {
+		switch {
+		case character == '(':
+			if depth > 0 {
+				masked[index] = '_'
+			}
+			depth++
+		case character == ')':
+			if depth--; depth > 0 {
+				masked[index] = '_'
+			}
+		case depth > 0:
+			masked[index] = '_'
+		}
+	}
+	return string(masked)
 }
 
 // maskSQLQuoted replaces the content of every single-quoted literal and
