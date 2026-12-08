@@ -177,6 +177,12 @@ func TestConstraintClausesWithoutNotValid(t *testing.T) {
 		{"-- a CHECK here is NOT VALID prose\nALTER TABLE a ADD COLUMN b BIGINT NOT NULL DEFAULT 1;", nil},
 		{"ALTER TABLE a DROP CONSTRAINT IF EXISTS c;\nCREATE TABLE t (x BIGINT CHECK (x > 0), y TEXT REFERENCES a(y));", nil},
 		{"ALTER TABLE a ADD CONSTRAINT u UNIQUE (b);", nil},
+		{"/* why */ ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0);", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)"}},
+		{"/* outer /* nested */ still a comment; */\nALTER TABLE a /* inline */ ADD CONSTRAINT c CHECK (x > 0);", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)"}},
+		{"/* ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0); */\nSELECT 1;", nil},
+		{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '/* not a comment') NOT VALID;", nil},
+		{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '--') /* NOT VALID */;", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '--')"}},
+		{"DO $$ BEGIN ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0); END $$;", []string{"DO $$ BEGIN ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)"}},
 	} {
 		got := constraintClausesWithoutNotValid(test.sql)
 		if strings.Join(got, "\n") != strings.Join(test.want, "\n") {
@@ -186,21 +192,69 @@ func TestConstraintClausesWithoutNotValid(t *testing.T) {
 }
 
 var (
-	alterTablePattern      = regexp.MustCompile(`(?i)^ALTER\s+TABLE\b`)
-	addClausePattern       = regexp.MustCompile(`(?i)\bADD\b`)
-	constraintKindPattern  = regexp.MustCompile(`(?i)\bCHECK\b|\bFOREIGN\s+KEY\b|\bREFERENCES\b`)
-	notValidPattern        = regexp.MustCompile(`(?i)\bNOT\s+VALID\b`)
-	whitespaceRunPattern   = regexp.MustCompile(`\s+`)
-	lineCommentLinePattern = regexp.MustCompile(`--[^\n]*`)
+	alterTablePattern     = regexp.MustCompile(`(?i)\bALTER\s+TABLE\b`)
+	addClausePattern      = regexp.MustCompile(`(?i)\bADD\b`)
+	constraintKindPattern = regexp.MustCompile(`(?i)\bCHECK\b|\bFOREIGN\s+KEY\b|\bREFERENCES\b`)
+	notValidPattern       = regexp.MustCompile(`(?i)\bNOT\s+VALID\b`)
+	whitespaceRunPattern  = regexp.MustCompile(`\s+`)
 )
+
+// stripSQLComments replaces -- line comments and /* */ block comments (which
+// nest in PostgreSQL) with a space, leaving single-quoted literals alone.
+func stripSQLComments(sql string) string {
+	var out strings.Builder
+	for index := 0; index < len(sql); {
+		switch rest := sql[index:]; {
+		case rest[0] == '\'':
+			end := strings.IndexByte(rest[1:], '\'')
+			if end < 0 {
+				out.WriteString(rest)
+				return out.String()
+			}
+			out.WriteString(rest[:end+2])
+			index += end + 2
+		case strings.HasPrefix(rest, "--"):
+			end := strings.IndexByte(rest, '\n')
+			if end < 0 {
+				end = len(rest)
+			}
+			out.WriteByte(' ')
+			index += end
+		case strings.HasPrefix(rest, "/*"):
+			depth := 0
+			for index < len(sql) {
+				switch {
+				case strings.HasPrefix(sql[index:], "/*"):
+					depth++
+					index += 2
+				case strings.HasPrefix(sql[index:], "*/"):
+					depth--
+					index += 2
+				default:
+					index++
+				}
+				if depth == 0 {
+					break
+				}
+			}
+			out.WriteByte(' ')
+		default:
+			out.WriteByte(rest[0])
+			index++
+		}
+	}
+	return out.String()
+}
 
 // constraintClausesWithoutNotValid returns, with whitespace collapsed, each
 // ADD clause of an ALTER TABLE statement in sql that adds a CHECK or a foreign
-// key without NOT VALID. Statements split on semicolons and clauses on commas,
-// both outside parentheses and string literals; line comments are dropped.
+// key without NOT VALID. Comments are dropped first. Statements split on
+// semicolons and clauses on commas, both outside parentheses and string
+// literals. ALTER TABLE may stand anywhere in a statement, so one inside a DO
+// block is checked too.
 func constraintClausesWithoutNotValid(sql string) []string {
 	var found []string
-	for _, statement := range splitTopLevel(lineCommentLinePattern.ReplaceAllString(sql, ""), ';') {
+	for _, statement := range splitTopLevel(stripSQLComments(sql), ';') {
 		statement = strings.TrimSpace(statement)
 		if !alterTablePattern.MatchString(statement) {
 			continue

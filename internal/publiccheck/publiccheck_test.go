@@ -285,8 +285,22 @@ func candidateFiles(t *testing.T, root string) []string {
 	if files, ok := gitFiles(root); ok {
 		return files
 	}
+	return walkFiles(t, root)
+}
+
+// walkFiles lists the files under root that are not private by .gitignore.
+// Without git, .gitignore still says which files are private and local: a
+// directory copy may hold a private configuration that git would never have
+// listed.
+func walkFiles(t *testing.T, root string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignore := parseIgnoreRules(string(data))
 	var files []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -300,13 +314,96 @@ func candidateFiles(t *testing.T, root string) []string {
 		if err != nil {
 			return err
 		}
-		files = append(files, filepath.ToSlash(rel))
+		if rel = filepath.ToSlash(rel); !ignored(ignore, rel) {
+			files = append(files, rel)
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return files
+}
+
+// ignoreRule is one .gitignore line in the forms this repository uses: an
+// optional leading "!" (re-include), a trailing "/" (directories only), and a
+// glob that is matched against the whole path when it contains a slash and
+// against a single path element otherwise.
+type ignoreRule struct {
+	pattern                   string
+	negate, dirOnly, anchored bool
+}
+
+func parseIgnoreRules(text string) []ignoreRule {
+	var rules []ignoreRule
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		var r ignoreRule
+		if r.negate = strings.HasPrefix(line, "!"); r.negate {
+			line = line[1:]
+		}
+		if r.dirOnly = strings.HasSuffix(line, "/"); r.dirOnly {
+			line = strings.TrimSuffix(line, "/")
+		}
+		r.anchored = strings.Contains(line, "/")
+		r.pattern = strings.TrimPrefix(line, "/")
+		rules = append(rules, r)
+	}
+	return rules
+}
+
+// ignored reports whether the file rel, or a directory above it, is matched
+// by the rules; as in git, the last matching rule decides.
+func ignored(rules []ignoreRule, rel string) bool {
+	parts := strings.Split(rel, "/")
+	result := false
+	for _, r := range rules {
+		for end := len(parts); end >= 1; end-- {
+			if end == len(parts) && r.dirOnly {
+				continue
+			}
+			target := parts[end-1]
+			if r.anchored {
+				target = strings.Join(parts[:end], "/")
+			}
+			if ok, _ := path.Match(r.pattern, target); ok {
+				result = !r.negate
+				break
+			}
+		}
+	}
+	return result
+}
+
+// TestNoGitFallbackHonoursGitignore pins that the fallback leaves out what
+// the shipped .gitignore keeps private, and nothing else.
+func TestNoGitFallbackHonoursGitignore(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRoot(t), ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := parseIgnoreRules(string(data))
+	for rel, want := range map[string]bool{
+		"configs/site.private.yaml":                  true,
+		"configs/site.local.yml":                     true,
+		"secrets/upstream.yaml":                      true,
+		"deploy/server.key":                          true,
+		".env.production":                            true,
+		"internal/web/frontend/node_modules/a/b.ts":  true,
+		".env.example":                               false,
+		"configs/audit-proxy.example.yaml":           false,
+		"internal/configs/site.private.yaml":         false,
+		"internal/publiccheck/publiccheck_test.go":   false,
+		"internal/storage/postgres/migrations/a.sql": false,
+		"internal/web/frontend/src/lib/theme.ts":     false,
+	} {
+		if got := ignored(rules, rel); got != want {
+			t.Errorf("ignored(%q) = %v, want %v", rel, got, want)
+		}
+	}
 }
 
 func gitFiles(root string) ([]string, bool) {

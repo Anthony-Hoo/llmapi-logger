@@ -31,7 +31,8 @@ import (
 //  2. no attribute value, and no message, is an error variable (err, or a
 //     name ending in Err or Error), an .Error() call or a request field
 //     (Header, URL, Body, ...). An error is logged through a classifier
-//     function that returns a stable code, such as storage.ErrorClass(err).
+//     function that returns a stable code, such as storage.ErrorClass(err);
+//     only the functions listed in errorClassifiers may take the error.
 //
 // An attribute list spread with args... is checked through the []any
 // literals and appends that build it in the same function.
@@ -80,6 +81,18 @@ var logSafetyExceptions = map[string]string{
 	`internal/observability/request_log.go | RequestCompletedMessage | "path" = completion.EscapedPath`: "the escaped path without query is a documented field of the request completion log (doc/features/13 §2)",
 }
 
+// errorClassifiers are the functions a log call may hand an error to, named
+// as the call is written. Each returns a stable code, never the error or its
+// text.
+var errorClassifiers = map[string]bool{
+	"ErrorClass":         true,
+	"storage.ErrorClass": true,
+	"bundle.ReasonOf":    true,
+	"staging.Reason":     true,
+	"fileErrorReason":    true,
+	"insights.ErrorCode": true,
+}
+
 // logLintExcludedDirs print to a terminal user, not to the service log.
 var logLintExcludedDirs = map[string]bool{
 	"internal/agentcli":     true,
@@ -111,6 +124,7 @@ const (
 	fixRequest    = "ordinary logs never carry a request's Header, URL, Query or Body: log a stable code or a count instead"
 	fixKey        = "attribute keys must be string literals listed in allowedLogKeys in internal/observability/logsafety_test.go; add the key there only if its value is a stable code, count, duration or identifier"
 	fixSpread     = "build the attribute list with a []any literal and appends in the function that logs it, so the log safety lint can check its keys and values"
+	fixClassifier = "a function that receives an error inside a log call must return a stable code, never the error or its text; if this one does, add it to errorClassifiers in internal/observability/logsafety_test.go"
 )
 
 type logFinding struct {
@@ -120,9 +134,10 @@ type logFinding struct {
 }
 
 type logScan struct {
-	calls    int
-	keys     map[string]bool
-	findings []logFinding
+	calls       int
+	keys        map[string]bool
+	classifiers map[string]bool // functions handed a bare error inside a log call
+	findings    []logFinding
 }
 
 func repoRoot(t *testing.T) string {
@@ -236,15 +251,23 @@ func (file *logFile) valueProblems(expr ast.Expr) []string {
 			if transparentCall(typed) {
 				return true
 			}
-			// A classifier such as storage.ErrorClass(err) may take the
-			// error itself; its receiver and other arguments are still
-			// checked, so request.Header.Get(...) and f(err.Error()) fail.
+			// A listed classifier such as storage.ErrorClass(err) may take
+			// the error itself. Any other function may hand the error or its
+			// text back (errors.Unwrap, errors.Join), so it may not. The
+			// receiver and other arguments are still checked, so
+			// request.Header.Get(...) and f(err.Error()) fail.
 			if selector, ok := typed.Fun.(*ast.SelectorExpr); ok {
 				ast.Inspect(selector.X, visit)
 			}
 			for _, argument := range typed.Args {
 				if !isErrorOperand(argument) {
 					ast.Inspect(argument, visit)
+					continue
+				}
+				name := file.text(typed.Fun)
+				file.scan.classifiers[name] = true
+				if !errorClassifiers[name] {
+					problems = append(problems, "passes the error value "+file.text(argument)+" to "+name+", which is not a listed classifier; "+fixClassifier)
 				}
 			}
 			return false
@@ -400,7 +423,7 @@ func (file *logFile) checkCall(body *ast.BlockStmt, call *ast.CallExpr) {
 func scanLogCalls(t *testing.T) *logScan {
 	t.Helper()
 	root := repoRoot(t)
-	scan := &logScan{keys: map[string]bool{}}
+	scan := &logScan{keys: map[string]bool{}, classifiers: map[string]bool{}}
 	for _, top := range []string{"internal", "cmd"} {
 		err := filepath.WalkDir(filepath.Join(root, top), func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
@@ -451,6 +474,36 @@ func scanLogCalls(t *testing.T) *logScan {
 	return scan
 }
 
+// TestLogValueProblemsDetector pins which attribute values the lint rejects,
+// so that the module scan below cannot quietly stop matching.
+func TestLogValueProblemsDetector(t *testing.T) {
+	for _, test := range []struct {
+		expr string
+		want int
+	}{
+		{`storage.ErrorClass(err)`, 0},
+		{`fileErrorReason(writeErr)`, 0},
+		{`len(items)`, 0},
+		{`err`, 1},
+		{`err.Error()`, 1},
+		{`fmt.Sprint(err)`, 1},
+		{`errors.Unwrap(err)`, 1},
+		{`errors.Join(err, closeErr)`, 2},
+		{`describe(err)`, 1},
+		{`storage.ErrorClass(errors.Unwrap(err))`, 1},
+		{`storage.ErrorClass(request.Header.Get("X"))`, 1},
+	} {
+		expr, err := parser.ParseExpr(test.expr)
+		if err != nil {
+			t.Fatalf("%s: %v", test.expr, err)
+		}
+		file := &logFile{set: token.NewFileSet(), scan: &logScan{keys: map[string]bool{}, classifiers: map[string]bool{}}}
+		if got := file.valueProblems(expr); len(got) != test.want {
+			t.Errorf("valueProblems(%s) reported %d problems, want %d: %v", test.expr, len(got), test.want, got)
+		}
+	}
+}
+
 func TestLogCallsCarryNoErrorTextOrUnlistedKeys(t *testing.T) {
 	scan := scanLogCalls(t)
 	if scan.calls < 100 || !scan.keys["audit_id"] || !scan.keys["storage_error"] {
@@ -476,6 +529,11 @@ func TestLogCallsCarryNoErrorTextOrUnlistedKeys(t *testing.T) {
 	for key := range allowedLogKeys {
 		if !scan.keys[key] {
 			stale = append(stale, "allowedLogKeys "+strconv.Quote(key))
+		}
+	}
+	for name := range errorClassifiers {
+		if !scan.classifiers[name] {
+			stale = append(stale, "errorClassifiers "+strconv.Quote(name))
 		}
 	}
 	sort.Strings(stale)

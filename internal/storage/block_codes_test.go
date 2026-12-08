@@ -94,54 +94,104 @@ func discoverBlockCodes(t *testing.T) map[string]string {
 			t.Fatalf("scan %s: %v", root, err)
 		}
 	}
+	return blockCodesIn(fileSet, packages)
+}
 
-	// String constants per package name, for identifiers and pkg.Name selectors.
-	constants := map[string]map[string]string{}
+// TestDiscoverBlockCodesDetector pins the ways of writing a block code that
+// the scan recognizes, so a new rejection cannot skip classification by being
+// written through a constant.
+func TestDiscoverBlockCodesDetector(t *testing.T) {
+	const source = `package sample
+
+type Decision struct {
+	StatusCode int
+	BlockCode  string
+}
+
+const packageCode = "package_code"
+
+func literal() Decision { return Decision{StatusCode: 400, BlockCode: "literal_code"} }
+
+func packageConstant() Decision { return Decision{BlockCode: packageCode} }
+
+func localConstant() Decision {
+	const localCode = "local_code"
+	return Decision{StatusCode: 400, BlockCode: localCode}
+}
+
+func throughHelper() Decision { return reject(403, "helper_code") }
+
+func reject(status int, blockCode string) Decision {
+	return Decision{StatusCode: status, BlockCode: blockCode}
+}
+`
+	fileSet := token.NewFileSet()
+	file, err := parser.ParseFile(fileSet, "sample.go", source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedKeys(blockCodesIn(fileSet, map[string][]*ast.File{"sample": {file}}))
+	want := []string{"helper_code", "literal_code", "local_code", "package_code"}
+	if !slices.Equal(got, want) {
+		t.Errorf("blockCodesIn found %v, want %v", got, want)
+	}
+}
+
+// blockCodesIn does the work of discoverBlockCodes on parsed files grouped by
+// package directory.
+func blockCodesIn(fileSet *token.FileSet, packages map[string][]*ast.File) map[string]string {
+	// String constants per package name, for identifiers and pkg.Name
+	// selectors. Constants declared inside functions are included, and scopes
+	// are ignored: a name with several values yields every one of them, which
+	// can only add codes to classify, never hide one.
+	constants := map[string]map[string][]string{}
 	for _, files := range packages {
 		for _, file := range files {
 			name := file.Name.Name
 			if constants[name] == nil {
-				constants[name] = map[string]string{}
+				constants[name] = map[string][]string{}
 			}
-			for _, decl := range file.Decls {
-				gen, ok := decl.(*ast.GenDecl)
+			ast.Inspect(file, func(node ast.Node) bool {
+				gen, ok := node.(*ast.GenDecl)
 				if !ok || gen.Tok != token.CONST {
-					continue
+					return true
 				}
 				for _, spec := range gen.Specs {
 					value := spec.(*ast.ValueSpec)
 					for index, ident := range value.Names {
 						if index < len(value.Values) {
 							if text, ok := stringLiteral(value.Values[index]); ok {
-								constants[name][ident.Name] = text
+								constants[name][ident.Name] = append(constants[name][ident.Name], text)
 							}
 						}
 					}
 				}
-			}
+				return false
+			})
 		}
 	}
 
 	codes := map[string]string{}
 	for _, files := range packages {
 		packageName := files[0].Name.Name
-		resolve := func(expr ast.Expr) (string, bool) {
+		resolve := func(expr ast.Expr) []string {
 			switch expr := expr.(type) {
 			case *ast.Ident:
-				text, ok := constants[packageName][expr.Name]
-				return text, ok
+				return constants[packageName][expr.Name]
 			case *ast.SelectorExpr:
 				if qualifier, ok := expr.X.(*ast.Ident); ok {
-					text, ok := constants[qualifier.Name][expr.Sel.Name]
-					return text, ok
+					return constants[qualifier.Name][expr.Sel.Name]
 				}
-				return "", false
+				return nil
 			default:
-				return stringLiteral(expr)
+				if text, ok := stringLiteral(expr); ok {
+					return []string{text}
+				}
+				return nil
 			}
 		}
 		record := func(expr ast.Expr) {
-			if text, ok := resolve(expr); ok {
+			for _, text := range resolve(expr) {
 				if _, seen := codes[text]; !seen {
 					codes[text] = fileSet.Position(expr.Pos()).String()
 				}

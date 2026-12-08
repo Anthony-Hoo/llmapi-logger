@@ -84,10 +84,32 @@ function scanCode(source: string, start: number, inExpression: boolean): [string
   return [out, i];
 }
 
-// A member access or call on a storage API: window.localStorage,
-// localStorage.setItem(...), sessionStorage["k"], indexedDB.open(...),
-// navigator.serviceWorker.register(...). A bare word in JSX text does not match.
-const storageAPI = /(?:\.\s*(?:localStorage|sessionStorage|indexedDB|serviceWorker)\b)|\b(?:localStorage|sessionStorage|indexedDB|serviceWorker)\s*(?:\??\.|\[|\()/;
+// A storage API name used as code. There is no TypeScript parser here, so the
+// name counts as code when it is:
+//   - a member: window.localStorage, navigator.serviceWorker;
+//   - used: localStorage.setItem(...), sessionStorage["k"], indexedDB.open(...);
+//   - a value: `const s = localStorage;`, `save(localStorage)`, `return
+//     sessionStorage`, `{ localStorage }`, or alone on a line of a wrapped
+//     expression. This is what catches an alias or a helper argument.
+// A bare word inside a sentence of JSX text ("不会使用 localStorage 或
+// sessionStorage 保存凭据") matches none of these. JSX text that puts the name
+// next to punctuation would; write such copy as a string expression, which is
+// blanked before matching.
+const name = "(?:localStorage|sessionStorage|indexedDB|serviceWorker)";
+const storageAPI = new RegExp(
+  [
+    `\\.\\s*${name}\\b`,
+    `\\b${name}\\s*(?:\\??\\.|[[(;,)\\]}=])`,
+    `(?:[=(,:?!&|[{]|\\.\\.\\.|\\b(?:return|typeof|await|new|case|void)\\s)\\s*${name}\\b`,
+    `^\\s*${name}\\s*$`,
+  ].join("|"),
+);
+
+// window["localStorage"]: a string literal is blanked by stripLiterals, so the
+// bracket form is matched on the raw line.
+const storageKeyAccess = new RegExp(`\\[\\s*["'\`]${name}["'\`]\\s*\\]`);
+
+const usesStorage = (code: string, raw: string) => storageAPI.test(code) || storageKeyAccess.test(raw);
 
 describe("browser storage boundary", () => {
   const files = Object.entries(modules);
@@ -105,6 +127,32 @@ describe("browser storage boundary", () => {
     expect(storageAPI.test(stripLiterals("const s = `a ${`b ${x}`} localStorage.c`;\n"))).toBe(false);
   });
 
+  it("sees a storage API passed around as a value, but not named in JSX text", () => {
+    const hit = (line: string) => usesStorage(stripLiterals(line), line);
+    for (const line of [
+      "const storage = localStorage;",
+      "const storage = window.sessionStorage",
+      "save(localStorage, credential);",
+      "save(credential, sessionStorage)",
+      "return localStorage",
+      "const { localStorage: storage } = window;",
+      "const stores = [localStorage, sessionStorage];",
+      "const s = enabled ? indexedDB : null;",
+      "    localStorage",
+      'window["localStorage"].setItem("token", credential);',
+      "const sw = navigator.serviceWorker;",
+    ]) {
+      expect(hit(line), line).toBe(true);
+    }
+    for (const line of [
+      "            登录成功后仅使用服务端设置的 HttpOnly Cookie；页面不会使用 localStorage 或 sessionStorage 保存凭据。",
+      'const copy = "localStorage";',
+      "const localStorageNote = 1;",
+    ]) {
+      expect(hit(line), line).toBe(false);
+    }
+  });
+
   it("keeps credentials out of localStorage, sessionStorage, IndexedDB and service workers", () => {
     const hits: string[] = [];
     for (const [path, raw] of files) {
@@ -115,7 +163,7 @@ describe("browser storage boundary", () => {
       stripLiterals(raw)
         .split(/\r?\n/)
         .forEach((line, index) => {
-          if (storageAPI.test(line)) {
+          if (usesStorage(line, lines[index])) {
             hits.push(`${path}:${index + 1}: ${lines[index].trim()}`);
           }
         });

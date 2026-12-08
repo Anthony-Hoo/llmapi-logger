@@ -139,26 +139,114 @@ func TestNginxSendsWholeDataPlaneToAuditProxy(t *testing.T) {
 	}
 }
 
-func TestNginxProxyCommonDoesNotBufferRetryOrTrustForwarding(t *testing.T) {
-	const file = "configs/nginx/proxy-common.inc"
-	conf := parseNginx(t, file, readRepoFile(t, file))
+// proxyCommonInclude is where Compose mounts configs/nginx/proxy-common.inc
+// inside the Nginx container (./configs/nginx:/etc/nginx/conf.d).
+const proxyCommonInclude = "/etc/nginx/conf.d/proxy-common.inc"
 
-	have := map[string]bool{}
-	for _, d := range conf {
-		have[d.name+" "+strings.Join(d.args, " ")] = true
+// dataPlaneLocation returns the directives in effect in the shipped
+// "location /", with the include of proxy-common.inc replaced by that file's
+// directives. An include of any other file fails: its content is not checked.
+func dataPlaneLocation(t *testing.T, conf, common string) []nginxDirective {
+	t.Helper()
+	const file = "configs/nginx/llmapi-logger.conf"
+	locations := collect(parseNginx(t, file, conf), "location")
+	if len(locations) != 1 {
+		t.Fatalf("%s: want exactly one location, found %d", file, len(locations))
 	}
-	required := []struct{ directive, why string }{
-		{"proxy_request_buffering off", "request bodies must stream to audit-proxy without Nginx buffering"},
-		{"proxy_buffering off", "responses, including streams, must reach the client without Nginx buffering"},
-		{"proxy_cache off", "data-plane responses must never be cached"},
-		{"gzip off", "Nginx must not transform data-plane responses"},
-		{"proxy_next_upstream off", "a failed request must not be retried, which would duplicate upstream calls and audit records"},
-		{"proxy_set_header X-Forwarded-For $remote_addr", "the client address must be set by this edge, not appended to a client-supplied value"},
-		{`proxy_set_header Forwarded ""`, "a client-supplied Forwarded header must be cleared"},
+	var effective []nginxDirective
+	included := false
+	for _, d := range locations[0].children {
+		if d.name != "include" {
+			effective = append(effective, d)
+			continue
+		}
+		if len(d.args) != 1 || d.args[0] != proxyCommonInclude {
+			t.Errorf("%s: location / includes %v; the only include allowed there is %s, so that every data-plane directive is checked by this test.", file, d.args, proxyCommonInclude)
+			continue
+		}
+		included = true
+		effective = append(effective, parseNginx(t, "configs/nginx/proxy-common.inc", common)...)
 	}
+	if !included {
+		t.Errorf("%s: location / does not include %s; without it none of the no-buffering, no-retry and forwarding-header settings apply to data-plane traffic. Restore the include.", file, proxyCommonInclude)
+	}
+	return effective
+}
+
+// dataPlaneProblems checks the directives in effect in "location /".
+func dataPlaneProblems(effective []nginxDirective) []string {
+	required := []struct{ name, key, value, why string }{
+		{"proxy_request_buffering", "", "off", "request bodies must stream to audit-proxy without Nginx buffering"},
+		{"proxy_buffering", "", "off", "responses, including streams, must reach the client without Nginx buffering"},
+		{"proxy_cache", "", "off", "data-plane responses must never be cached"},
+		{"gzip", "", "off", "Nginx must not transform data-plane responses"},
+		{"proxy_next_upstream", "", "off", "a failed request must not be retried, which would duplicate upstream calls and audit records"},
+		{"proxy_set_header", "X-Forwarded-For", "$remote_addr", "the client address must be set by this edge, not appended to a client-supplied value"},
+		{"proxy_set_header", "Forwarded", `""`, "a client-supplied Forwarded header must be cleared"},
+	}
+	var problems []string
 	for _, r := range required {
-		if !have[r.directive] {
-			t.Errorf("%s: missing top-level %q: %s. Restore the directive.", file, r.directive, r.why)
+		want := r.name + " " + r.value
+		if r.key != "" {
+			want = r.name + " " + r.key + " " + r.value
+		}
+		found := false
+		for _, d := range effective {
+			if d.name != r.name || (r.key != "" && (len(d.args) == 0 || !strings.EqualFold(d.args[0], r.key))) {
+				continue
+			}
+			found = true
+			if got := d.name + " " + strings.Join(d.args, " "); got != want {
+				problems = append(problems, "location / sets \""+got+"\", want \""+want+"\": "+r.why+".")
+			}
+		}
+		if !found {
+			problems = append(problems, "location / lacks \""+want+"\": "+r.why+". Restore the directive in configs/nginx/proxy-common.inc.")
+		}
+	}
+	return problems
+}
+
+func TestNginxDataPlaneDoesNotBufferRetryOrTrustForwarding(t *testing.T) {
+	conf := readRepoFile(t, "configs/nginx/llmapi-logger.conf")
+	common := readRepoFile(t, "configs/nginx/proxy-common.inc")
+	for _, problem := range dataPlaneProblems(dataPlaneLocation(t, conf, common)) {
+		t.Errorf("configs/nginx: %s", problem)
+	}
+
+	nginx := loadCompose(t)["nginx"]
+	mounted := false
+	for _, v := range nginx.Volumes {
+		if s, ok := v.(string); ok && strings.HasPrefix(s, "./configs/nginx:/etc/nginx/conf.d") {
+			mounted = true
+		}
+	}
+	if !mounted {
+		t.Errorf("compose.yaml: nginx no longer mounts ./configs/nginx at /etc/nginx/conf.d, so %s is not the checked configs/nginx/proxy-common.inc; update proxyCommonInclude together with the mount.", proxyCommonInclude)
+	}
+}
+
+// TestDataPlaneProblemsDetector pins that the check reads the directives in
+// effect in the location, not the detached include file.
+func TestDataPlaneProblemsDetector(t *testing.T) {
+	common := readRepoFile(t, "configs/nginx/proxy-common.inc")
+	effective := func(location string) []nginxDirective {
+		return append(parseNginx(t, "location", location), parseNginx(t, "common", common)...)
+	}
+	if problems := dataPlaneProblems(effective("proxy_pass http://audit_proxy_backend;")); len(problems) != 0 {
+		t.Errorf("shipped directives reported: %v", problems)
+	}
+	if problems := dataPlaneProblems(parseNginx(t, "location", "proxy_pass http://audit_proxy_backend;")); len(problems) != 7 {
+		t.Errorf("a location without the include reported %d problems, want 7: %v", len(problems), problems)
+	}
+	for _, override := range []string{
+		"proxy_buffering on;",
+		"proxy_next_upstream error timeout;",
+		"proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+		"proxy_set_header forwarded $http_forwarded;",
+	} {
+		if problems := dataPlaneProblems(effective(override)); len(problems) != 1 {
+			t.Errorf("override %q reported %d problems, want 1: %v", override, len(problems), problems)
 		}
 	}
 }
