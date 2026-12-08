@@ -2,6 +2,8 @@ package archtest
 
 import (
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"path"
 	"strconv"
 	"strings"
@@ -84,27 +86,77 @@ func TestDataPlaneReadAllIsBounded(t *testing.T) {
 		if !inAnyPackage(src.pkg, dataPlanePackages) {
 			continue
 		}
-		names := importNames(src.file)
-		ast.Inspect(src.file, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
+		for _, pos := range unboundedReadAll(src.file) {
+			t.Errorf("%s: io.ReadAll on the data plane (%s) must be called directly, with io.LimitReader or http.MaxBytesReader as its argument; wrap the reader with an explicit byte limit, and do not assign io.ReadAll to a variable or pass it to a helper.",
+				src.fset.Position(pos), strings.Join(dataPlanePackages, ", "))
+		}
+	}
+}
+
+// unboundedReadAll returns every reference to io.ReadAll in file other than a
+// direct call whose argument is io.LimitReader(...) or
+// http.MaxBytesReader(...). A reference that is not called on the spot (an
+// alias, a function argument) counts, since the later call cannot be checked.
+func unboundedReadAll(file *ast.File) []token.Pos {
+	names := importNames(file)
+	isReadAll := func(expr ast.Expr) bool {
+		imp, name, ok := qualifiedRef(expr, names)
+		return ok && imp == "io" && name == "ReadAll"
+	}
+	bounded := map[ast.Expr]bool{}
+	var found []token.Pos
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.CallExpr:
+			if !isReadAll(typed.Fun) || len(typed.Args) != 1 {
 				return true
 			}
-			if imp, name, ok := qualifiedRef(call.Fun, names); !ok || imp != "io" || name != "ReadAll" {
-				return true
-			}
-			if len(call.Args) == 1 {
-				if inner, ok := call.Args[0].(*ast.CallExpr); ok {
-					imp, name, ok := qualifiedRef(inner.Fun, names)
-					if ok && ((imp == "io" && name == "LimitReader") || (imp == "net/http" && name == "MaxBytesReader")) {
-						return true
-					}
+			if inner, ok := typed.Args[0].(*ast.CallExpr); ok {
+				imp, name, ok := qualifiedRef(inner.Fun, names)
+				if ok && ((imp == "io" && name == "LimitReader") || (imp == "net/http" && name == "MaxBytesReader")) {
+					bounded[typed.Fun] = true
 				}
 			}
-			t.Errorf("%s: io.ReadAll on the data plane (%s) must read through io.LimitReader or http.MaxBytesReader directly in its argument; wrap the reader with an explicit byte limit.",
-				src.fset.Position(call.Pos()), strings.Join(dataPlanePackages, ", "))
-			return true
-		})
+		case *ast.SelectorExpr:
+			if isReadAll(typed) && !bounded[typed] {
+				found = append(found, typed.Pos())
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func TestUnboundedReadAllDetector(t *testing.T) {
+	const source = `package sample
+
+import (
+	"io"
+	"net/http"
+)
+
+func bounded(r io.Reader, w http.ResponseWriter, request *http.Request) {
+	_, _ = io.ReadAll(io.LimitReader(r, 1<<20))
+	_, _ = io.ReadAll(http.MaxBytesReader(w, request.Body, 1<<20))
+}
+
+func direct(r io.Reader) ([]byte, error) { return io.ReadAll(r) }
+
+func alias(r io.Reader) ([]byte, error) {
+	readAll := io.ReadAll
+	return readAll(r)
+}
+
+func passed(r io.Reader) ([]byte, error) { return apply(io.ReadAll, r) }
+
+func apply(read func(io.Reader) ([]byte, error), r io.Reader) ([]byte, error) { return read(r) }
+`
+	file, err := parser.ParseFile(token.NewFileSet(), "sample.go", source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := unboundedReadAll(file); len(found) != 3 {
+		t.Errorf("unboundedReadAll found %d references, want 3 (direct, alias, passed)", len(found))
 	}
 }
 

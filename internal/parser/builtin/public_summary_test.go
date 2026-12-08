@@ -58,13 +58,12 @@ func plantValue(value any, eventType string) any {
 func plantField(key string, field any, eventType string) any {
 	switch key {
 	case "arguments":
-		// A complete argument document gets a canary in every string; a stream
-		// fragment is left alone, since a canary could land outside a string
-		// literal and break the joined JSON.
+		// A complete argument document gets a canary in every string; a
+		// stream fragment is seeded by plantFragment.
 		if text, ok := field.(string); ok {
 			var decoded any
 			if decodeStrict([]byte(text), &decoded) != nil {
-				return field
+				return plantFragment(key, field)
 			}
 			if _, container := decoded.(map[string]any); !container {
 				return field
@@ -76,7 +75,7 @@ func plantField(key string, field any, eventType string) any {
 			return string(encoded)
 		}
 	case "partial_json":
-		return field
+		return plantFragment(key, field)
 	case "input", "args":
 		// Anthropic tool_use input and Gemini functionCall args are argument
 		// objects: every string in them is payload.
@@ -85,7 +84,7 @@ func plantField(key string, field any, eventType string) any {
 		}
 	case "delta":
 		if strings.Contains(eventType, "arguments") {
-			return field
+			return plantFragment(key, field)
 		}
 	}
 	if proseKeys[key] {
@@ -107,6 +106,31 @@ func plantField(key string, field any, eventType string) any {
 		}
 	}
 	return plantValue(field, eventType)
+}
+
+// fragmentOpensObject matches a streamed piece of an argument document that
+// starts with an object and its first key.
+var fragmentOpensObject = regexp.MustCompile(`^\s*\{\s*"`)
+
+// fragmentCanaries counts the seeded stream fragments per JSON key, so the
+// test can tell that every streamed form was exercised.
+var fragmentCanaries = map[string]int{}
+
+// plantFragment seeds one streamed piece of a tool argument document
+// (Anthropic partial_json, Chat Completions arguments, Responses argument
+// delta). A canary cannot go just anywhere in a piece, since it could land
+// outside a string literal; a piece that opens an object takes an extra first
+// member instead, which keeps the joined document valid JSON wherever the
+// stream is cut. Other pieces are left as they are.
+func plantFragment(key string, field any) any {
+	text, ok := field.(string)
+	if !ok || !fragmentOpensObject.MatchString(text) {
+		return field
+	}
+	open := strings.IndexByte(text, '{')
+	fragmentCanaries[key]++
+	mark := canary("argument_fragment")
+	return text[:open+1] + `"` + mark + `":"` + mark + `",` + text[open+1:]
 }
 
 // plantLeaves puts a canary in front of every non-empty string of an argument
@@ -268,6 +292,7 @@ func TestPublicSummaryCarriesNoPayloadText(t *testing.T) {
 
 	mark := []byte(canaryMark)
 	planted := map[string]int{}
+	clear(fragmentCanaries)
 	for _, test := range payloadCases(t) {
 		adapter, ok := builtin.Registry().Lookup(test.parser)
 		if !ok {
@@ -298,6 +323,11 @@ func TestPublicSummaryCarriesNoPayloadText(t *testing.T) {
 			t.Errorf("parser %q has no exchange with planted payload text; add one to the fixture catalogue or to handCases so its public summary is checked", name)
 		}
 	}
+	for _, key := range []string{"partial_json", "arguments", "delta"} {
+		if fragmentCanaries[key] == 0 {
+			t.Errorf("no streamed tool-argument fragment at JSON key %q was seeded with a canary; the fixtures no longer stream arguments in that form, or plantFragment no longer matches them, so streamed tool arguments are not checked", key)
+		}
+	}
 	if bytes.Contains(logs.Bytes(), mark) {
 		var offending []string
 		for _, line := range strings.Split(logs.String(), "\n") {
@@ -308,5 +338,5 @@ func TestPublicSummaryCarriesNoPayloadText(t *testing.T) {
 		t.Errorf("parsing logged payload text (%s), first lines:\n%s\nLogs are plaintext and outlive the encrypted bodies; log ids, sizes and stable codes, never message, reasoning, tool or error text.",
 			strings.Join(leakedKinds(logs.Bytes()), ", "), strings.Join(offending, "\n"))
 	}
-	t.Logf("exchanges with planted payload per parser: %v", planted)
+	t.Logf("exchanges with planted payload per parser: %v; seeded argument fragments per key: %v", planted, fragmentCanaries)
 }

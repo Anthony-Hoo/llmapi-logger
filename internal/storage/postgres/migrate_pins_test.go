@@ -183,6 +183,11 @@ func TestConstraintClausesWithoutNotValid(t *testing.T) {
 		{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '/* not a comment') NOT VALID;", nil},
 		{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '--') /* NOT VALID */;", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (x <> '--')"}},
 		{"DO $$ BEGIN ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0); END $$;", []string{"DO $$ BEGIN ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)"}},
+		{"ALTER TABLE a ADD COLUMN review_status TEXT DEFAULT 'check';", nil},
+		{"ALTER TABLE a ADD COLUMN note TEXT DEFAULT 'foreign key, references';", nil},
+		{`ALTER TABLE a ADD COLUMN "check" TEXT;`, nil},
+		{"ALTER TABLE a ADD CONSTRAINT c CHECK (b <> 'NOT VALID');", []string{"ALTER TABLE a ADD CONSTRAINT c CHECK (b <> 'NOT VALID')"}},
+		{"COMMENT ON TABLE a IS 'alter table a add check later';", nil},
 	} {
 		got := constraintClausesWithoutNotValid(test.sql)
 		if strings.Join(got, "\n") != strings.Join(test.want, "\n") {
@@ -256,17 +261,37 @@ func constraintClausesWithoutNotValid(sql string) []string {
 	var found []string
 	for _, statement := range splitTopLevel(stripSQLComments(sql), ';') {
 		statement = strings.TrimSpace(statement)
-		if !alterTablePattern.MatchString(statement) {
+		if !alterTablePattern.MatchString(maskSQLQuoted(statement)) {
 			continue
 		}
 		for _, clause := range splitTopLevel(statement, ',') {
-			clause = strings.TrimSpace(whitespaceRunPattern.ReplaceAllString(clause, " "))
-			if addClausePattern.MatchString(clause) && constraintKindPattern.MatchString(clause) && !notValidPattern.MatchString(clause) {
-				found = append(found, clause)
+			// Keywords count only outside quotes: DEFAULT 'check' adds no
+			// constraint, and CHECK (x <> 'NOT VALID') is not NOT VALID.
+			syntax := maskSQLQuoted(clause)
+			if addClausePattern.MatchString(syntax) && constraintKindPattern.MatchString(syntax) && !notValidPattern.MatchString(syntax) {
+				found = append(found, strings.TrimSpace(whitespaceRunPattern.ReplaceAllString(clause, " ")))
 			}
 		}
 	}
 	return found
+}
+
+// maskSQLQuoted replaces the content of every single-quoted literal and
+// double-quoted identifier with underscores, keeping the quotes and the length.
+func maskSQLQuoted(sql string) string {
+	masked := []byte(sql)
+	var quote byte
+	for index, character := range masked {
+		switch {
+		case quote == 0 && (character == '\'' || character == '"'):
+			quote = character
+		case character == quote:
+			quote = 0
+		case quote != 0:
+			masked[index] = '_'
+		}
+	}
+	return string(masked)
 }
 
 func splitTopLevel(text string, separator byte) []string {

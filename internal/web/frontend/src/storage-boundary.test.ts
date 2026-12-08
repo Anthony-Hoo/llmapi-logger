@@ -17,6 +17,9 @@ const modules = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.{ts,t
 
 const allowed = new Set(["./lib/theme.ts"]);
 
+/** A quoted string that is exactly one storage API name. */
+const storageKey = /^(["'])(?:localStorage|sessionStorage|indexedDB|serviceWorker)\1$/;
+
 const blank = (text: string) => text.replace(/[^\n]/g, " ");
 
 /**
@@ -52,7 +55,11 @@ function scanCode(source: string, start: number, inExpression: boolean): [string
         end += source[end] === "\\" ? 2 : 1;
       }
       end = Math.min(end + 1, source.length);
-      out += blank(source.slice(i, end));
+      // A literal that is exactly a storage API name is kept, so that
+      // window["localStorage"] stays visible; prose that mentions the name is
+      // longer than the name and is blanked like any other string.
+      const literal = source.slice(i, end);
+      out += storageKey.test(literal) ? literal : blank(literal);
       i = end;
     } else if (ch === "`") {
       out += " ";
@@ -105,11 +112,11 @@ const storageAPI = new RegExp(
   ].join("|"),
 );
 
-// window["localStorage"]: a string literal is blanked by stripLiterals, so the
-// bracket form is matched on the raw line.
-const storageKeyAccess = new RegExp(`\\[\\s*["'\`]${name}["'\`]\\s*\\]`);
+// window["localStorage"]: stripLiterals keeps a string literal that is exactly
+// a storage API name, so the bracket form is matched on the stripped code too.
+const storageKeyAccess = new RegExp(`\\[\\s*["']${name}["']\\s*\\]`);
 
-const usesStorage = (code: string, raw: string) => storageAPI.test(code) || storageKeyAccess.test(raw);
+const usesStorage = (code: string) => storageAPI.test(code) || storageKeyAccess.test(code);
 
 describe("browser storage boundary", () => {
   const files = Object.entries(modules);
@@ -128,7 +135,7 @@ describe("browser storage boundary", () => {
   });
 
   it("sees a storage API passed around as a value, but not named in JSX text", () => {
-    const hit = (line: string) => usesStorage(stripLiterals(line), line);
+    const hit = (line: string) => usesStorage(stripLiterals(line));
     for (const line of [
       "const storage = localStorage;",
       "const storage = window.sessionStorage",
@@ -147,7 +154,11 @@ describe("browser storage boundary", () => {
     for (const line of [
       "            登录成功后仅使用服务端设置的 HttpOnly Cookie；页面不会使用 localStorage 或 sessionStorage 保存凭据。",
       'const copy = "localStorage";',
+      'save("localStorage", value);',
       "const localStorageNote = 1;",
+      '// Do not use window["localStorage"] for credentials',
+      `const message = 'Never use window["localStorage"]';`,
+      '/* window["sessionStorage"].setItem("token", t) */',
     ]) {
       expect(hit(line), line).toBe(false);
     }
@@ -163,7 +174,7 @@ describe("browser storage boundary", () => {
       stripLiterals(raw)
         .split(/\r?\n/)
         .forEach((line, index) => {
-          if (usesStorage(line, lines[index])) {
+          if (usesStorage(line)) {
             hits.push(`${path}:${index + 1}: ${lines[index].trim()}`);
           }
         });

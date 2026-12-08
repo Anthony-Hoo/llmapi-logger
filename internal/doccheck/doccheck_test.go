@@ -19,10 +19,11 @@ import (
 )
 
 // docMarkdownPath matches a path to a Markdown file under the repository's
-// top-level doc/ directory, optionally reached through ./ or ../ segments.
-// Paths such as skill/doc/x.md or configs/doc/x.md are not matched because
-// doc/ must start the path or follow ./ or ../ only.
-var docMarkdownPath = regexp.MustCompile(`(?:^|[\s"'(=:,])(?:\.\.?/)*doc/[A-Za-z0-9_./-]*\.md\b`)
+// top-level doc/ directory, optionally reached through ./ or ../ segments or
+// a leading slash (as in root + "/doc/x.md"). Paths such as skill/doc/x.md or
+// configs/doc/x.md are not matched because doc/ must start the path or follow
+// those segments only.
+var docMarkdownPath = regexp.MustCompile(`(?:^|[\s"'(=:,])/?(?:\.\.?/)*doc/[A-Za-z0-9_./-]*\.md\b`)
 
 // allowlist holds "relative/path_test.go: literal" entries that may keep
 // pointing at a design document. Prefer moving the asserted text into testdata
@@ -97,6 +98,12 @@ func TestDocReferencesDetector(t *testing.T) {
 		{`"configs/x.md"`, false},
 		{`"` + d + `/features/x.txt"`, false},
 		{`filepath.Join(base, "` + d + `")`, false},
+		{`filepath.Join(repoRoot(t), "` + d + `", "features", "x.md")`, true},
+		{`os.ReadFile(filepath.Join(root, "..", "` + d + `", "deployment", "README.md"))`, true},
+		{`root + "/` + d + `/features/x.md"`, true},
+		{`filepath.Join(root, "skill", "` + d + `", "x.md")`, false},
+		{`filepath.Join(root, "` + d + `", name)`, false},
+		{`root + "/skill/` + d + `/x.md"`, false},
 	}
 	for _, c := range cases {
 		src := "package p\n\nvar _ = " + c.expr + "\n"
@@ -159,16 +166,22 @@ func constantString(expr ast.Expr) (string, bool) {
 		right, ok := constantString(e.Y)
 		return left + right, ok
 	case *ast.CallExpr:
-		if !isJoinCall(e.Fun) || len(e.Args) == 0 {
+		if !isJoinCall(e.Fun) {
 			return "", false
 		}
-		parts := make([]string, 0, len(e.Args))
-		for _, arg := range e.Args {
-			part, ok := constantString(arg)
+		// Fold the constant arguments at the end of the call, so that
+		// filepath.Join(repoRoot(t), "doc", "features", "x.md") is read as
+		// doc/features/x.md whatever the leading expression is.
+		var parts []string
+		for index := len(e.Args) - 1; index >= 0; index-- {
+			part, ok := constantString(e.Args[index])
 			if !ok {
-				return "", false
+				break
 			}
-			parts = append(parts, part)
+			parts = append([]string{part}, parts...)
+		}
+		if len(parts) == 0 {
+			return "", false
 		}
 		return strings.Join(parts, "/"), true
 	}

@@ -44,7 +44,13 @@ func TestNewAPITransportsIgnoreProxyEnvironment(t *testing.T) {
 	defer proxy.Close()
 	t.Setenv("HTTP_PROXY", proxy.URL)
 	t.Setenv("HTTPS_PROXY", proxy.URL)
-	t.Setenv("NO_PROXY", "")
+	// Go falls back to the lower-case spelling when the upper-case one is
+	// empty, and ignores HTTP_PROXY altogether when REQUEST_METHOD says the
+	// process is a CGI script; an inherited value of either would switch the
+	// environment proxy off and leave nothing to check.
+	for _, name := range []string{"NO_PROXY", "no_proxy", "REQUEST_METHOD"} {
+		t.Setenv(name, "")
+	}
 
 	// A reserved name that never resolves: a direct request fails at DNS,
 	// a proxied one reaches the recording proxy. Loopback targets would not
