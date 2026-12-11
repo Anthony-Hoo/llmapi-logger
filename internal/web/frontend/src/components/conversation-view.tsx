@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import { extractStructuredContent } from "../lib/images";
 import { buildUserInputOutline, type UserInputOutlineEntry } from "../lib/user-input-outline";
 import { Badge } from "./ui/badge";
+import { Select } from "./ui/select";
 import { blockLabelClassName, codeBlockClassName, emptyStateClassName } from "./ui/styles";
 import { ImageAttachments } from "./image-attachments";
 
@@ -135,6 +136,13 @@ export function ConversationView({
     () => buildUserInputOutline(messages ?? [], injectedUserTextPrefixes),
     [messages, injectedUserTextPrefixes],
   );
+  const [roleFilter, setRoleFilter] = useState("all");
+  const visibleMessages = useMemo(() => {
+    const list = messages ?? [];
+    return list
+      .map((message, position) => ({ message, position }))
+      .filter(({ message }) => roleFilter === "all" || message.role === roleFilter);
+  }, [messages, roleFilter]);
 
   if (!messages || messages.length === 0) {
     return (
@@ -149,15 +157,33 @@ export function ConversationView({
   return (
     <div className="space-y-stack">
       <div className="flex flex-wrap items-center gap-2 text-label text-subtle">
-        <Badge variant="outline">{messages.length} 条消息</Badge>
+        <Badge variant="outline">
+          {roleFilter === "all" ? messages.length : `${visibleMessages.length} / ${messages.length}`} 条消息
+        </Badge>
+        <Select
+          aria-label="消息类型筛选"
+          className="h-7 w-auto text-label"
+          value={roleFilter}
+          onChange={(event) => setRoleFilter(event.target.value)}
+        >
+          <option value="all">全部类型</option>
+          <option value="user">只看用户输入</option>
+          <option value="assistant">只看助手回复</option>
+          <option value="system">只看系统指令</option>
+          <option value="developer">只看开发者指令</option>
+          <option value="tool">只看工具结果</option>
+        </Select>
         {partCounts.toolCalls > 0 ? <Badge variant="outline">{partCounts.toolCalls} 次工具调用</Badge> : null}
         {partCounts.toolResults > 0 ? <Badge variant="outline">{partCounts.toolResults} 条工具结果</Badge> : null}
         <span>按代理解析出的原始顺序展示</span>
       </div>
 
-      <div className={outline.length > 0 ? "grid grid-cols-[minmax(0,1fr)_1.5rem] gap-3" : undefined}>
+      {visibleMessages.length === 0 ? (
+        <div className={emptyStateClassName}>当前类型筛选下没有消息。</div>
+      ) : (
+      <div className={outline.length > 0 && roleFilter === "all" ? "grid grid-cols-[minmax(0,1fr)_1.5rem] gap-3" : undefined}>
         <ol className="ml-2 min-w-0 space-y-3 border-l-2 border-border pl-5">
-          {messages.map((message, position) => (
+          {visibleMessages.map(({ message, position }) => (
             <ConversationMessageView
               key={`${message.index}-${position}`}
               message={message}
@@ -166,8 +192,9 @@ export function ConversationView({
             />
           ))}
         </ol>
-        {outline.length > 0 ? <UserInputRail entries={outline} anchorPrefix={anchorPrefix} /> : null}
+        {outline.length > 0 && roleFilter === "all" ? <UserInputRail entries={outline} anchorPrefix={anchorPrefix} /> : null}
       </div>
+      )}
     </div>
   );
 }
