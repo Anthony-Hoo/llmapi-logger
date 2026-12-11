@@ -319,6 +319,9 @@ export interface AuditFilters {
   user_agent?: string;
   newapi_user_id?: string;
   newapi_token_id?: string;
+  token_name?: string;
+  from_ns?: string;
+  to_ns?: string;
   forward_status?: string;
   conversation?: string;
   collapse?: boolean;

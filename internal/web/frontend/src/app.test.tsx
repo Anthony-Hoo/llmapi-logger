@@ -505,6 +505,9 @@ describe("audit filters", () => {
 		userAgent=""
 		newAPIUserID=""
 		newAPITokenID=""
+		tokenName=""
+		fromTime=""
+		toTime=""
 		forwardStatus=""
 		statusClass=""
 		statusCode=""
@@ -515,6 +518,9 @@ describe("audit filters", () => {
 		onUserAgentChange={() => undefined}
 		onNewAPIUserIDChange={() => undefined}
         onNewAPITokenIDChange={() => undefined}
+        onTokenNameChange={() => undefined}
+        onFromTimeChange={() => undefined}
+        onToTimeChange={() => undefined}
         onForwardStatusChange={() => undefined}
 		onStatusClassChange={() => undefined}
 		onStatusCodeChange={() => undefined}
@@ -544,6 +550,9 @@ describe("audit filters", () => {
         userAgent=""
         newAPIUserID=""
         newAPITokenID=""
+        tokenName=""
+        fromTime=""
+        toTime=""
         forwardStatus=""
 		statusClass=""
 		statusCode=""
@@ -555,6 +564,9 @@ describe("audit filters", () => {
         onUserAgentChange={() => undefined}
         onNewAPIUserIDChange={() => undefined}
         onNewAPITokenIDChange={() => undefined}
+        onTokenNameChange={() => undefined}
+        onFromTimeChange={() => undefined}
+        onToTimeChange={() => undefined}
         onForwardStatusChange={() => undefined}
 		onStatusClassChange={() => undefined}
 		onStatusCodeChange={() => undefined}
@@ -582,6 +594,9 @@ describe("audit filters", () => {
         userAgent=""
         newAPIUserID=""
         newAPITokenID=""
+        tokenName=""
+        fromTime=""
+        toTime=""
         forwardStatus=""
         statusClass="5xx"
         statusCode="503"
@@ -593,6 +608,9 @@ describe("audit filters", () => {
         onUserAgentChange={() => undefined}
         onNewAPIUserIDChange={() => undefined}
         onNewAPITokenIDChange={() => undefined}
+        onTokenNameChange={() => undefined}
+        onFromTimeChange={() => undefined}
+        onToTimeChange={() => undefined}
         onForwardStatusChange={() => undefined}
         onStatusClassChange={() => undefined}
         onStatusCodeChange={() => undefined}
@@ -626,6 +644,9 @@ describe("audit filters", () => {
         userAgent=""
         newAPIUserID=""
         newAPITokenID=""
+        tokenName=""
+        fromTime=""
+        toTime=""
         forwardStatus=""
         statusClass=""
         statusCode=""
@@ -637,6 +658,9 @@ describe("audit filters", () => {
         onUserAgentChange={() => undefined}
         onNewAPIUserIDChange={() => undefined}
         onNewAPITokenIDChange={() => undefined}
+        onTokenNameChange={() => undefined}
+        onFromTimeChange={() => undefined}
+        onToTimeChange={() => undefined}
         onForwardStatusChange={() => undefined}
         onStatusClassChange={() => undefined}
         onStatusCodeChange={() => undefined}
