@@ -383,6 +383,9 @@ export function Dashboard({
   const [draftUserAgent, setDraftUserAgent] = useState("");
 	const [draftNewAPIUserID, setDraftNewAPIUserID] = useState("");
   const [draftNewAPITokenID, setDraftNewAPITokenID] = useState("");
+  const [draftTokenName, setDraftTokenName] = useState("");
+  const [draftFromTime, setDraftFromTime] = useState("");
+  const [draftToTime, setDraftToTime] = useState("");
   const [draftForwardStatus, setDraftForwardStatus] = useState("");
   const [draftStatusClass, setDraftStatusClass] = useState("");
   const [draftStatusCode, setDraftStatusCode] = useState("");
@@ -461,6 +464,9 @@ export function Dashboard({
       // never be sent.
 	  newapi_user_id: isDeveloper ? undefined : draftNewAPIUserID || undefined,
       newapi_token_id: isDeveloper ? undefined : draftNewAPITokenID || undefined,
+      token_name: isDeveloper ? undefined : draftTokenName.trim() || undefined,
+      from_ns: datetimeLocalToNS(draftFromTime),
+      to_ns: datetimeLocalToNS(draftToTime),
       forward_status: draftForwardStatus || undefined,
       conversation: filters.conversation,
       collapse: filters.collapse,
@@ -613,6 +619,9 @@ export function Dashboard({
           userAgent={draftUserAgent}
 		  newAPIUserID={draftNewAPIUserID}
           newAPITokenID={draftNewAPITokenID}
+          tokenName={draftTokenName}
+          fromTime={draftFromTime}
+          toTime={draftToTime}
           forwardStatus={draftForwardStatus}
 		  statusClass={draftStatusClass}
 		  statusCode={draftStatusCode}
@@ -624,6 +633,9 @@ export function Dashboard({
           onUserAgentChange={setDraftUserAgent}
 		  onNewAPIUserIDChange={setDraftNewAPIUserID}
           onNewAPITokenIDChange={setDraftNewAPITokenID}
+          onTokenNameChange={setDraftTokenName}
+          onFromTimeChange={setDraftFromTime}
+          onToTimeChange={setDraftToTime}
           onForwardStatusChange={setDraftForwardStatus}
 		  onStatusClassChange={setDraftStatusClass}
 		  onUpstreamErrorClassChange={setDraftUpstreamErrorClass}
@@ -1010,6 +1022,9 @@ export function AuditFiltersPanel({
   userAgent,
 	newAPIUserID,
   newAPITokenID,
+  tokenName,
+  fromTime,
+  toTime,
   forwardStatus,
 	statusClass,
 	statusCode,
@@ -1022,6 +1037,9 @@ export function AuditFiltersPanel({
   onUserAgentChange,
 	onNewAPIUserIDChange,
   onNewAPITokenIDChange,
+  onTokenNameChange,
+  onFromTimeChange,
+  onToTimeChange,
   onForwardStatusChange,
 	onStatusClassChange,
 	onStatusCodeChange,
@@ -1033,6 +1051,9 @@ export function AuditFiltersPanel({
   userAgent: string;
 	newAPIUserID: string;
   newAPITokenID: string;
+  tokenName: string;
+  fromTime: string;
+  toTime: string;
   forwardStatus: string;
 	statusClass: string;
 	statusCode: string;
@@ -1046,6 +1067,9 @@ export function AuditFiltersPanel({
   onUserAgentChange: (value: string) => void;
 	onNewAPIUserIDChange: (value: string) => void;
   onNewAPITokenIDChange: (value: string) => void;
+  onTokenNameChange: (value: string) => void;
+  onFromTimeChange: (value: string) => void;
+  onToTimeChange: (value: string) => void;
   onForwardStatusChange: (value: string) => void;
 	onStatusClassChange: (value: string) => void;
 	onStatusCodeChange: (value: string) => void;
@@ -1098,9 +1122,25 @@ export function AuditFiltersPanel({
 
           <details className={insetPanelClassName}>
             <summary className="cursor-pointer px-3 py-2 text-label font-medium text-muted hover:text-foreground">
-			  {showCallerFilters ? "高级筛选（路径、Token ID、转发状态、HTTP 状态、上游拒绝分类）" : "高级筛选（路径、转发状态、HTTP 状态、上游拒绝分类）"}
+			  {showCallerFilters ? "高级筛选（时间、路径、Token ID、转发状态、HTTP 状态、上游拒绝分类）" : "高级筛选（路径、转发状态、HTTP 状态、上游拒绝分类）"}
             </summary>
 			<div className="grid gap-2 border-t px-3 py-2.5 sm:grid-cols-2 xl:grid-cols-4">
+			  <FilterField label="起始时间" htmlFor="filter-from-time">
+				<Input
+				  id="filter-from-time"
+				  type="datetime-local"
+				  value={fromTime}
+				  onChange={(event) => onFromTimeChange(event.target.value)}
+				/>
+			  </FilterField>
+			  <FilterField label="结束时间" htmlFor="filter-to-time">
+				<Input
+				  id="filter-to-time"
+				  type="datetime-local"
+				  value={toTime}
+				  onChange={(event) => onToTimeChange(event.target.value)}
+				/>
+			  </FilterField>
               <FilterField label="路径" htmlFor="filter-path">
                 <Input
                   id="filter-path"
@@ -1117,6 +1157,16 @@ export function AuditFiltersPanel({
 				  value={newAPITokenID}
 				  onChange={(event) => onNewAPITokenIDChange(event.target.value)}
 				  placeholder="如 42"
+				/>
+			  </FilterField>
+			  ) : null}
+			  {showCallerFilters ? (
+			  <FilterField label="NewAPI Token Name" htmlFor="filter-token-name">
+				<Input
+				  id="filter-token-name"
+				  value={tokenName}
+				  onChange={(event) => onTokenNameChange(event.target.value)}
+				  placeholder="如 key 名称"
 				/>
 			  </FilterField>
 			  ) : null}
@@ -2338,6 +2388,16 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
       {children}
     </section>
   );
+}
+
+function datetimeLocalToNS(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const ms = new Date(trimmed).getTime();
+  if (Number.isNaN(ms)) return undefined;
+  // Millisecond integers stringified then padded keeps nanosecond precision
+  // beyond Number.MAX_SAFE_INTEGER.
+  return String(ms) + "000000";
 }
 
 function FilterField({ label, htmlFor, children }: { label: string; htmlFor: string; children: ReactNode }) {

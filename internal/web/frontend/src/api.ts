@@ -411,6 +411,15 @@ export function createApiClient(
       if (filters.newapi_token_id?.trim()) {
         query.set("newapi_token_id", filters.newapi_token_id.trim());
       }
+      if (filters.token_name?.trim()) {
+        query.set("token_name", filters.token_name.trim());
+      }
+      if (filters.from_ns) {
+        query.set("from_ns", filters.from_ns);
+      }
+      if (filters.to_ns) {
+        query.set("to_ns", filters.to_ns);
+      }
       if (filters.forward_status) {
         query.set("forward_status", filters.forward_status);
       }
